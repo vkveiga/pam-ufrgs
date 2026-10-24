@@ -17,7 +17,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['change-page', 'update:modelValue', 'open-turmas-modal', 'open-course-modal', 'clear-browser-data'])
+const emit = defineEmits(['change-page', 'update:modelValue', 'open-turmas-modal', 'open-electives-modal', 'open-ai-modal', 'open-course-modal', 'clear-browser-data'])
 
 const isCompact = ref(false)
 
@@ -90,6 +90,22 @@ const selectPage = (pageName) => {
         :active="currentPage === 'saved_schedules'"
         @click="selectPage('saved_schedules')"
       ></v-list-item>
+
+      <v-list-item
+        prepend-icon="mdi-flag-checkered"
+        title="Previsão de Formatura"
+        value="graduation_plan"
+        :active="currentPage === 'graduation_plan'"
+        @click="selectPage('graduation_plan')"
+      ></v-list-item>
+
+      <v-list-item
+        prepend-icon="mdi-bookmark-multiple-outline"
+        title="Previsões Salvas"
+        value="saved_graduation_plans"
+        :active="currentPage === 'saved_graduation_plans'"
+        @click="selectPage('saved_graduation_plans')"
+      ></v-list-item>
     </v-list>
 
     <template v-slot:append>
@@ -106,6 +122,18 @@ const selectPage = (pageName) => {
           prepend-icon="mdi-database-clock-outline"
           title="Atualizar Turmas"
           @click="emit('open-turmas-modal')"
+        ></v-list-item>
+
+        <v-list-item
+          prepend-icon="mdi-star-check-outline"
+          title="Minhas Eletivas"
+          @click="emit('open-electives-modal')"
+        ></v-list-item>
+
+        <v-list-item
+          prepend-icon="mdi-robot-outline"
+          title="Assistente IA"
+          @click="emit('open-ai-modal')"
         ></v-list-item>
 
         <v-list-item

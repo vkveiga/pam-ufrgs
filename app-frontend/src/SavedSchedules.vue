@@ -1,7 +1,7 @@
 <script setup>
 import { ref, onMounted, reactive, watch } from 'vue'
 import { useDisplay } from 'vuetify'
-import { dataService } from './services/dataService'
+import { dataService, escapeHtml } from './services/dataService'
 import { curriculumService } from './services/curriculumService'
 import ElectiveSuggestionsModal from './components/ElectiveSuggestionsModal.vue'
 
@@ -236,6 +236,14 @@ const onAddElectiveSection = ({ gradeObj, section, course }) => {
     })
   }
 
+  recomputeGradeLayout(gradeObj)
+  dataService.saveSavedSchedules(savedSchedules.value)
+  showSnackbar(`Eletiva "${course.code} - ${course.name}" adicionada com sucesso à grade salva!`, 'success')
+}
+
+// Recalcula os campos derivados (ordenação, faixa de horário, agrupamento por dia) depois de
+// qualquer alteração em gradeObj.items - usado tanto ao adicionar quanto ao remover uma eletiva.
+const recomputeGradeLayout = (gradeObj) => {
   const sortedItems = sortSchedule(gradeObj.items)
   gradeObj.items = sortedItems
 
@@ -273,9 +281,16 @@ const onAddElectiveSection = ({ gradeObj, section, course }) => {
   gradeObj.endHour = endHour
   gradeObj.totalHeight = (endHour - startHour + 1) * HOUR_HEIGHT
   gradeObj.selected_course_count = new Set(sortedItems.map(i => i.course_code || i.course_id)).size
+}
 
+const removeElectiveFromSchedule = (gradeObj, item) => {
+  if (!gradeObj || !item) return
+  const sectionId = item.section_id
+  const removedName = `${item.course_code} - ${item.course_name}`
+  gradeObj.items = (gradeObj.items || []).filter(i => i.section_id !== sectionId)
+  recomputeGradeLayout(gradeObj)
   dataService.saveSavedSchedules(savedSchedules.value)
-  showSnackbar(`Eletiva "${course.code} - ${course.name}" adicionada com sucesso à grade salva!`, 'success')
+  showSnackbar(`Eletiva "${removedName}" removida da grade salva.`, 'success')
 }
 
 const formatPrintRoom = (room) => {
@@ -297,7 +312,7 @@ const exportToPDF = (gradeObj) => {
   const printHourHeight = Math.min(56, Math.max(36, Math.floor(620 / numHours)))
   const printScaleY = printHourHeight / 60
   const printTotalHeight = numHours * printHourHeight
-  const semesterStr = gradeObj.semester || localStorage.getItem('ufrgs_selected_semester') || '2026/2'
+  const semesterStr = gradeObj.semester || dataService.getCurrentSemester()
   
   const uniqueSectionsMap = new Map()
   ;(gradeObj.items || []).forEach(item => {
@@ -316,20 +331,20 @@ const exportToPDF = (gradeObj) => {
   let tableRows = ''
   uniqueSectionsMap.forEach(item => {
     const timesList = (item.schedulesList || []).map(s => {
-      const cleanRoom = formatPrintRoom(s.room)
-      return `${s.day_of_week} das ${s.start_time?.substring(0, 5)} às ${s.end_time?.substring(0, 5)}${cleanRoom ? ` (${cleanRoom})` : ''}`
+      const cleanRoom = escapeHtml(formatPrintRoom(s.room))
+      return `${escapeHtml(s.day_of_week)} das ${s.start_time?.substring(0, 5)} às ${s.end_time?.substring(0, 5)}${cleanRoom ? ` (${cleanRoom})` : ''}`
     }).join('<br>')
 
     const obsText = item.observacao || dataService.getSectionObservation(item.course_code || item.course_id, item.section_code) || dataService.getCourseObservation(item.course_code || item.course_id) || ''
 
     tableRows += `
       <tr>
-        <td><strong>${item.course_name || item.course_code}</strong></td>
-        <td>${item.course_code}</td>
-        <td>${item.section_code}</td>
-        <td>${item.professor_name || '—'}</td>
+        <td><strong>${escapeHtml(item.course_name || item.course_code)}</strong></td>
+        <td>${escapeHtml(item.course_code)}</td>
+        <td>${escapeHtml(item.section_code)}</td>
+        <td>${item.professor_name ? escapeHtml(item.professor_name) : '—'}</td>
         <td>${timesList}</td>
-        <td>${obsText ? obsText.replace(/\n/g, '<br>') : '—'}</td>
+        <td>${obsText ? escapeHtml(obsText).replace(/\n/g, '<br>') : '—'}</td>
       </tr>
     `
   })
@@ -361,15 +376,15 @@ const exportToPDF = (gradeObj) => {
       const isElective = isElectiveItem(item)
       const palette = getPrintPalette(item.campus)
       const isShort = duration < 75
-      const cleanRoom = formatPrintRoom(item.room)
+      const cleanRoom = escapeHtml(formatPrintRoom(item.room))
           const cap = dataService.getSectionCapacity(item, curriculumService.getSelectedCourse())
           const capHtml = cap !== null ? ` <span style="font-size: 0.9em; opacity: 0.9;">(👥 ${cap} vagas)</span>` : ''
           dayCards += `
         <div class="class-card ${isShort ? 'short-card' : ''} ${isElective ? 'elective-hatched' : ''}" style="top: ${top}px; height: ${height}px; background-color: ${palette.bg} !important; border-left: 4px solid ${palette.border} !important; color: ${palette.text} !important;">
-          <div class="class-card-title" style="color: ${palette.text} !important;">${item.course_name || item.course_code}</div>
-          <div class="class-card-details turma-details" style="color: ${palette.text} !important; opacity: 0.95;"><strong>Turma:</strong> ${item.section_code}${capHtml}</div>
+          <div class="class-card-title" style="color: ${palette.text} !important;">${escapeHtml(item.course_name || item.course_code)}</div>
+          <div class="class-card-details turma-details" style="color: ${palette.text} !important; opacity: 0.95;"><strong>Turma:</strong> ${escapeHtml(item.section_code)}${capHtml}</div>
           ${cleanRoom ? `<div class="class-card-details location-details" style="color: ${palette.text} !important; opacity: 0.9;">📍 ${cleanRoom}</div>` : ''}
-          ${item.professor_name ? `<div class="class-card-details professor-details" style="color: ${palette.text} !important; opacity: 0.85;"><strong>Prof:</strong> ${item.professor_name}</div>` : ''}
+          ${item.professor_name ? `<div class="class-card-details professor-details" style="color: ${palette.text} !important; opacity: 0.85;"><strong>Prof:</strong> ${escapeHtml(item.professor_name)}</div>` : ''}
         </div>
       `
     })
@@ -865,9 +880,9 @@ const exportToPDF = (gradeObj) => {
   <v-container fluid class="pa-0">
     <!-- Cabeçalho -->
     <v-card class="mb-6 rounded-xl border-thin shadow-premium bg-surface" elevation="1">
-      <v-card-text class="pa-6 d-flex justify-space-between align-center flex-wrap gap-4">
+      <v-card-text class="pa-6 d-flex justify-space-between align-center flex-wrap ga-4">
         <div>
-          <div class="d-flex align-center gap-3 mb-1">
+          <div class="d-flex align-center ga-3 mb-1">
             <v-icon icon="mdi-bookmark-check" color="primary" size="x-large"></v-icon>
             <span class="text-h4 font-weight-bold">Grades Salvas</span>
             <v-chip color="primary" variant="tonal" class="font-weight-bold ml-2">
@@ -879,7 +894,7 @@ const exportToPDF = (gradeObj) => {
           </div>
         </div>
 
-        <div class="d-flex gap-3 align-center">
+        <div class="d-flex ga-3 align-center">
           <v-btn
             v-if="savedSchedules.length > 0"
             color="error"
@@ -923,7 +938,7 @@ const exportToPDF = (gradeObj) => {
     </v-card>
 
     <!-- Lista de Grades Salvas -->
-    <div v-else class="d-flex flex-column gap-6">
+    <div v-else class="d-flex flex-column ga-6">
       <v-card
         v-for="(grade, idx) in savedSchedules"
         :key="grade.id"
@@ -931,15 +946,15 @@ const exportToPDF = (gradeObj) => {
         class="rounded-xl border-thin shadow-premium bg-surface"
       >
         <!-- Cabeçalho do Cartão da Grade Salva -->
-        <v-card-title class="pa-5 bg-surface-light border-bottom d-flex justify-space-between align-center flex-wrap gap-3">
-          <div class="d-flex align-center gap-3">
+        <v-card-title class="pa-5 bg-surface-light border-bottom d-flex justify-space-between align-center flex-wrap ga-3">
+          <div class="d-flex align-center ga-3">
             <v-avatar color="primary" variant="tonal" size="42" class="font-weight-bold">
               #{{ idx + 1 }}
             </v-avatar>
 
             <div>
               <!-- Se estiver renomeando este item -->
-              <div v-if="renamingSchedule?.id === grade.id" class="d-flex align-center gap-2">
+              <div v-if="renamingSchedule?.id === grade.id" class="d-flex align-center ga-2">
                 <v-text-field
                   v-model="newScheduleName"
                   density="compact"
@@ -955,12 +970,12 @@ const exportToPDF = (gradeObj) => {
               </div>
 
               <!-- Exibição Normal do Nome -->
-              <div v-else class="d-flex align-center gap-2">
+              <div v-else class="d-flex align-center ga-2">
                 <span class="text-h6 font-weight-bold">{{ grade.name }}</span>
                 <v-btn icon="mdi-pencil-outline" size="x-small" variant="text" title="Renomear grade" @click="startRenaming(grade)"></v-btn>
               </div>
 
-              <div class="text-caption text-medium-emphasis d-flex align-center gap-3 mt-1">
+              <div class="text-caption text-medium-emphasis d-flex align-center ga-3 mt-1">
                 <span>Salva em: {{ new Date(grade.createdAt).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) }}</span>
                 <span>•</span>
                 <span class="font-weight-bold text-primary">{{ grade.selected_course_count || (grade.items ? new Set(grade.items.map(i => i.course_code || i.course_id)).size : 0) }} disciplina(s)</span>
@@ -971,7 +986,7 @@ const exportToPDF = (gradeObj) => {
           </div>
 
           <!-- Ações da Grade Salva -->
-          <div class="d-flex align-center gap-2 flex-wrap">
+          <div class="d-flex align-center ga-2 flex-wrap">
             <v-btn
               color="warning"
               variant="flat"
@@ -1013,7 +1028,7 @@ const exportToPDF = (gradeObj) => {
         </v-card-title>
 
         <!-- Alternador de Modo de Visualização (Grade / Dia a Dia) -->
-        <div v-show="!collapsedSchedules[grade.id]" class="px-5 pt-3 pb-1 d-flex align-center justify-space-between flex-wrap gap-2 border-bottom">
+        <div v-show="!collapsedSchedules[grade.id]" class="px-5 pt-3 pb-1 d-flex align-center justify-space-between flex-wrap ga-2 border-bottom">
           <div class="text-caption text-medium-emphasis">
             <span v-if="getViewMode(grade.id) === 'timeline'">Visualizando em formato Dia a Dia (otimizado para celular/lista)</span>
             <span v-else>Visualizando tabela horária completa (deslize horizontalmente se necessário)</span>
@@ -1052,22 +1067,33 @@ const exportToPDF = (gradeObj) => {
                 </v-tab>
               </v-tabs>
 
-              <div v-if="grade.groupedByDay && grade.groupedByDay[getTimelineDay(grade.id)] && grade.groupedByDay[getTimelineDay(grade.id)].length > 0" class="d-flex flex-column gap-3">
+              <div v-if="grade.groupedByDay && grade.groupedByDay[getTimelineDay(grade.id)] && grade.groupedByDay[getTimelineDay(grade.id)].length > 0" class="d-flex flex-column ga-3">
                 <v-card
                   v-for="item in grade.groupedByDay[getTimelineDay(grade.id)]"
                   :key="item.id || item.course_code + '-' + item.start_time"
                   variant="outlined"
                   color="primary"
-                  class="pa-4 rounded-xl d-flex flex-column gap-2"
+                  class="pa-4 rounded-xl d-flex flex-column ga-2"
                 >
-                  <div class="d-flex justify-space-between align-center flex-wrap gap-2">
+                  <div class="d-flex justify-space-between align-center flex-wrap ga-2">
                     <span class="font-weight-bold text-subtitle-1 text-primary">{{ item.course_code }} - {{ item.course_name }}</span>
-                    <v-chip size="small" color="primary" variant="flat" class="font-weight-bold">
-                      {{ item.start_time.slice(0,5) }} às {{ item.end_time.slice(0,5) }}
-                    </v-chip>
+                    <div class="d-flex align-center ga-1">
+                      <v-chip size="small" color="primary" variant="flat" class="font-weight-bold">
+                        {{ item.start_time.slice(0,5) }} às {{ item.end_time.slice(0,5) }}
+                      </v-chip>
+                      <v-btn
+                        v-if="isElectiveItem(item)"
+                        icon="mdi-close"
+                        size="x-small"
+                        variant="text"
+                        color="error"
+                        title="Remover eletiva da grade salva"
+                        @click="removeElectiveFromSchedule(grade, item)"
+                      ></v-btn>
+                    </div>
                   </div>
 
-                  <div class="d-flex align-center gap-4 text-body-2 flex-wrap">
+                  <div class="d-flex align-center ga-4 text-body-2 flex-wrap">
                     <span class="d-flex align-center"><strong>Turma:</strong>&nbsp;{{ item.section_code }}</span>
                     <span v-if="item.professor_name" class="d-flex align-center"><v-icon size="16" class="mr-1">mdi-account</v-icon> {{ item.professor_name }}</span>
                     <span class="d-flex align-center"><v-icon size="16" class="mr-1">mdi-map-marker</v-icon> Campus: {{ item.campus || extractCampus(item.room) }}</span>
@@ -1138,6 +1164,16 @@ const exportToPDF = (gradeObj) => {
                           :class="{ 'elective-card-hatched': isElectiveItem(item) }"
                           :style="getCardStyle(item, grade.startHour || 8)"
                         >
+                          <v-btn
+                            v-if="isElectiveItem(item)"
+                            icon="mdi-close"
+                            size="x-small"
+                            variant="flat"
+                            color="error"
+                            class="elective-remove-btn"
+                            title="Remover eletiva da grade salva"
+                            @click.stop="removeElectiveFromSchedule(grade, item)"
+                          ></v-btn>
                           <div class="text-caption font-weight-bold card-title-clamp">
                             {{ item.course_name }}
                           </div>
@@ -1327,6 +1363,14 @@ const exportToPDF = (gradeObj) => {
 
 .elective-card-hatched {
   border: 1.5px dashed currentColor !important;
+}
+
+.elective-remove-btn {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  z-index: 5;
+  opacity: 0.85;
 }
 
 .card-title-clamp {

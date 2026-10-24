@@ -10,7 +10,11 @@ import GenerateSchedules from './GenerateSchedules.vue'
 import GeneratedSchedule from './GeneratedSchedule.vue'
 import CurriculumCanvas from './components/CurriculumCanvas.vue'
 import TurmasModal from './components/TurmasModal.vue'
+import ElectivesModal from './components/ElectivesModal.vue'
+import AiAssistantModal from './components/AiAssistantModal.vue'
 import SavedSchedules from './SavedSchedules.vue'
+import GraduationPlan from './GraduationPlan.vue'
+import SavedGraduationPlans from './SavedGraduationPlans.vue'
 
 const { mobile } = useDisplay()
 const showMobileWarning = ref(true)
@@ -23,6 +27,9 @@ watch(() => mobile.value, (isMobile) => {
 
 const currentPage = ref('home')
 const showTurmasModal = ref(false)
+const showElectivesModal = ref(false)
+const showAiModal = ref(false)
+const graduationPlanKey = ref(0)
 const showCourseModal = ref(false)
 const isChangingCourse = ref(false)
 const turmasUpdateTrigger = ref(0)
@@ -72,6 +79,7 @@ const confirmCourseSelection = () => {
 }
 
 const navigateTo = (pageName) => {
+  if (pageName === 'graduation_plan') graduationPlanKey.value++
   currentPage.value = pageName
 }
 
@@ -96,6 +104,8 @@ const clearAllBrowserData = () => {
       :current-course-name="currentCourseName"
       @change-page="navigateTo"
       @open-turmas-modal="showTurmasModal = true"
+      @open-electives-modal="showElectivesModal = true"
+      @open-ai-modal="showAiModal = true"
       @open-course-modal="openCourseModal"
       @clear-browser-data="clearAllBrowserData"
     />
@@ -107,7 +117,7 @@ const clearAllBrowserData = () => {
         @click="drawer = !drawer"
       ></v-app-bar-nav-icon>
 
-      <v-toolbar-title class="font-weight-bold d-flex align-center gap-2 mr-2 mr-md-4" :class="mobile ? 'text-subtitle-1' : 'text-h6'" style="flex: 0 1 auto;">
+      <v-toolbar-title class="font-weight-bold d-flex align-center ga-2 mr-2 mr-md-4" :class="mobile ? 'text-subtitle-1' : 'text-h6'" style="flex: 0 1 auto;">
         <span>PAM - UFRGS</span>
       </v-toolbar-title>
 
@@ -142,7 +152,7 @@ const clearAllBrowserData = () => {
 
       <v-spacer></v-spacer>
 
-      <div class="d-flex align-center gap-1 gap-md-2">
+      <div class="d-flex align-center ga-1 ga-md-2">
         <v-btn
           v-if="!mobile"
           variant="tonal"
@@ -225,13 +235,24 @@ const clearAllBrowserData = () => {
           v-else-if="currentPage === 'saved_schedules'"
           @change-page="navigateTo"
         />
+
+        <GraduationPlan
+          v-else-if="currentPage === 'graduation_plan'"
+          :key="graduationPlanKey"
+          @change-page="navigateTo"
+        />
+
+        <SavedGraduationPlans
+          v-else-if="currentPage === 'saved_graduation_plans'"
+          @change-page="navigateTo"
+        />
       </v-container>
     </v-main>
 
     <!-- Modal de Seleção de Curso -->
     <v-dialog v-model="showCourseModal" persistent max-width="480">
       <v-card class="rounded-xl p-4">
-        <v-card-title class="text-h6 font-weight-bold d-flex align-center gap-2 pt-4 px-6">
+        <v-card-title class="text-h6 font-weight-bold d-flex align-center ga-2 pt-4 px-6">
           <v-icon color="primary">mdi-school</v-icon>
           Selecione o seu Curso
         </v-card-title>
@@ -273,6 +294,15 @@ const clearAllBrowserData = () => {
       v-model="showTurmasModal"
       @turmas-updated="refreshTurmasInfo"
     />
+
+    <!-- Modal de Gerenciamento de Eletivas -->
+    <ElectivesModal
+      v-model="showElectivesModal"
+      @updated="graduationPlanKey++"
+    />
+
+    <!-- Modal do Assistente de IA -->
+    <AiAssistantModal v-model="showAiModal" />
   </v-app>
 </template>
 
@@ -280,8 +310,5 @@ const clearAllBrowserData = () => {
 .app-background {
   background: var(--v-theme-background) !important;
   min-height: 100vh;
-}
-.gap-2 {
-  gap: 8px;
 }
 </style>

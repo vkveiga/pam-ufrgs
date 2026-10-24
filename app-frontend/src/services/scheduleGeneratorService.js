@@ -1,4 +1,5 @@
 import { fuzzyMatchName } from '../utils/searchUtils'
+import { getCampusFromRoom } from '../data/courseCampus'
 
 export const scheduleGeneratorService = {
   normalizeDay(dayStr) {
@@ -94,7 +95,8 @@ export const scheduleGeneratorService = {
           t._precomputed_slots = (t.schedules || []).map(s => ({
             dayNorm: this.normalizeDay(s.day_of_week),
             start: this.timeToMinutes(s.start_time),
-            end: this.timeToMinutes(s.end_time)
+            end: this.timeToMinutes(s.end_time),
+            campus: getCampusFromRoom(s.room)
           }))
         }
         if (!this.sectionViolatesHardBlock(t, hardBlocks)) {
@@ -187,7 +189,7 @@ export const scheduleGeneratorService = {
         const slots = section._precomputed_slots || []
         slots.forEach(s => {
           if (!daySlots[s.dayNorm]) daySlots[s.dayNorm] = []
-          daySlots[s.dayNorm].push({ start: s.start, end: s.end })
+          daySlots[s.dayNorm].push({ start: s.start, end: s.end, campus: s.campus })
 
           preferredWindows.forEach(pw => {
             const pwDayNorm = this.normalizeDay(pw.day_of_week || pw.dia)
@@ -205,17 +207,20 @@ export const scheduleGeneratorService = {
 
       const activeDays = Object.keys(daySlots).length
       let totalGapMinutes = 0
+      let campusSwitches = 0
 
       Object.values(daySlots).forEach(slots => {
         slots.sort((a, b) => a.start - b.start)
         for (let i = 0; i < slots.length - 1; i++) {
           const gap = slots[i + 1].start - slots[i].end
           if (gap > 0) totalGapMinutes += gap
+          if (slots[i].campus && slots[i + 1].campus && slots[i].campus !== slots[i + 1].campus) campusSwitches++
         }
       })
 
       score -= (Math.max(0, activeDays - 1) * 0.35)
       score -= (totalGapMinutes / 60) * 0.08
+      score -= campusSwitches * 0.5
 
       return {
         score: parseFloat(score.toFixed(2)),
@@ -232,9 +237,9 @@ export const scheduleGeneratorService = {
     return scoredOptions.slice(0, limit)
   },
 
-  diagnoseConflicts(selectedCourses = [], turmas = [], restrictions = []) {
+  diagnoseConflicts(selectedCourses = [], turmas = [], restrictions = [], otherCurriculumCodes = new Set()) {
     if (!selectedCourses || selectedCourses.length === 0) {
-      return { reasons: ['Nenhuma disciplina foi selecionada.'] }
+      return { reasons: ['Nenhuma disciplina foi selecionada.'], unavailableReasons: [], conflictReasons: [], restrictedReasons: [] }
     }
 
     const hardBlocks = (restrictions || []).filter(r => r.restriction_type === 'hard_block' || !r.restriction_type)
@@ -284,6 +289,14 @@ export const scheduleGeneratorService = {
     }
 
     const reasons = []
+    // unavailableReasons: disciplina simplesmente não tem turma cadastrada em nenhum currículo
+    // neste período - normal pra semestres futuros, não é um conflito real.
+    // restrictedReasons: a turma existe neste período, mas só foi importada/aberta pro OUTRO
+    // currículo - não é "sem dado", é uma restrição real que vale a pena o aluno conferir.
+    // conflictReasons: turmas existem mas colidem entre si ou com bloqueios - problema de verdade.
+    const unavailableReasons = []
+    const restrictedReasons = []
+    const conflictReasons = []
     const unschedulableSubsets = []
 
     const isSupersetOfKnownUnschedulable = (codesSet) => {
@@ -293,7 +306,15 @@ export const scheduleGeneratorService = {
       const code = c.code || c.id
       const secs = sectionsByCourse[code] || []
       if (secs.length === 0) {
-        reasons.push(`A disciplina "${c.name || code}" não possui turmas oferecidas para o seu curso neste semestre.`)
+        if (otherCurriculumCodes.has(String(code).toUpperCase())) {
+          const msg = `A disciplina "${c.name || code}" tem turma neste semestre, mas só aberta para o outro currículo. Confirme no Portal do Aluno se abre vaga para o seu currículo também.`
+          reasons.push(msg)
+          restrictedReasons.push(msg)
+        } else {
+          const msg = `A disciplina "${c.name || code}" não possui turmas oferecidas para o seu curso neste semestre.`
+          reasons.push(msg)
+          unavailableReasons.push(msg)
+        }
         unschedulableSubsets.push([code])
       } else if ((validSectionsByCourse[code] || []).length === 0) {
         const uniqueSecSlots = new Set()
@@ -323,6 +344,7 @@ export const scheduleGeneratorService = {
           msg += `\n• Turmas da disciplina ocorrem em: ${secSlotsStr || 'horários bloqueados'}\n• Colidem diretamente com os bloqueios em: ${blocksStr}`
         }
         reasons.push(msg)
+        conflictReasons.push(msg)
         unschedulableSubsets.push([code])
       }
     })
@@ -378,6 +400,7 @@ export const scheduleGeneratorService = {
               msg += `\n• Coincidência obrigatória nos horários: ${overlapStr}`
             }
             reasons.push(msg)
+            conflictReasons.push(msg)
             unschedulableSubsets.push([codeA, codeB])
           }
         }
@@ -396,7 +419,9 @@ export const scheduleGeneratorService = {
           })
           if (res.length === 0) {
             const names = currentSubset.map(c => `"${c.name || c.code}"`).join(', ')
-            reasons.push(`Incompatibilidade indireta entre ${size} disciplinas: O conjunto formado por ${names} não pode ser cursado junto pois a escolha da turma de uma disciplina bloqueia os horários das únicas turmas restantes das outras. Ao remover qualquer uma dessas disciplinas, torna-se possível gerar a grade.`)
+            const indirectMsg = `Incompatibilidade indireta entre ${size} disciplinas: O conjunto formado por ${names} não pode ser cursado junto pois a escolha da turma de uma disciplina bloqueia os horários das únicas turmas restantes das outras. Ao remover qualquer uma dessas disciplinas, torna-se possível gerar a grade.`
+            reasons.push(indirectMsg)
+            conflictReasons.push(indirectMsg)
             unschedulableSubsets.push(Array.from(codesSet))
           }
         }
@@ -415,9 +440,11 @@ export const scheduleGeneratorService = {
     }
 
     if (reasons.length === 0) {
-      reasons.push('Não foi possível gerar uma grade sem colisões combinando todas as disciplinas selecionadas e os bloqueios de horário. Tente remover ao menos uma disciplina ou liberar mais horários no seu calendário.')
+      const fallbackMsg = 'Não foi possível gerar uma grade sem colisões combinando todas as disciplinas selecionadas e os bloqueios de horário. Tente remover ao menos uma disciplina ou liberar mais horários no seu calendário.'
+      reasons.push(fallbackMsg)
+      conflictReasons.push(fallbackMsg)
     }
 
-    return { reasons }
+    return { reasons, unavailableReasons, restrictedReasons, conflictReasons }
   }
 }

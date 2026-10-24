@@ -1,17 +1,50 @@
 import academicData from '../data/academic_data.json'
 import { curriculumService } from './curriculumService'
 
+export function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]))
+}
+
+// Disciplinas equivalentes (mesma matéria, ofertada em modalidades diferentes) - concluir uma
+// dispensa a outra. Único caso hoje: Probabilidade e Estatística presencial (MAT02219, matriz
+// obrigatória) e EAD (MAT02050, aparece no catálogo como eletiva).
+const EQUIVALENT_COURSE_CODES = {
+  MAT02219: ['MAT02050'],
+  MAT02050: ['MAT02219']
+}
+
 const STORAGE_KEYS = {
   COMPLETED_COURSES: 'ufrgs_pma_completed_courses',
   DESIRED_COURSES: 'ufrgs_pma_desired_courses',
+  DESIRED_COURSES_BACKUP: 'ufrgs_pma_desired_courses_backup',
   RESTRICTIONS: 'ufrgs_pma_restrictions',
   SELECTED_CURRICULUM: 'ufrgs_pma_selected_curriculum',
   CUSTOM_TURMAS: 'ufrgs_pma_custom_turmas',
   CUSTOM_TURMAS_DATE: 'ufrgs_pma_custom_turmas_date',
-  SAVED_SCHEDULES: 'ufrgs_pma_saved_schedules'
+  SAVED_SCHEDULES: 'ufrgs_pma_saved_schedules',
+  CREDIT_LIMIT: 'ufrgs_pma_credit_limit',
+  GRADUATION_PLAN: 'ufrgs_pma_graduation_plan',
+  SEMESTER_CREDIT_LIMITS: 'ufrgs_pma_semester_credit_limits',
+  SAVED_GRADUATION_PLANS: 'ufrgs_pma_saved_graduation_plans',
+  PLAN_PREFERENCES: 'ufrgs_pma_plan_preferences',
+  FROZEN_COURSES: 'ufrgs_pma_frozen_courses'
 }
 
+const DEFAULT_PLAN_PREFERENCES = { avoidScheduleConflicts: true, groupByCampus: false, limitHardSubjects: false }
+
+const CURRENT_SEMESTER = '2026/2' // ponytail: só existe 1 semestre hoje; trocar aqui na virada
+
 export const dataService = {
+  getCurrentSemester() {
+    return localStorage.getItem('ufrgs_selected_semester') || CURRENT_SEMESTER
+  },
+
+  setCurrentSemester(semester) {
+    localStorage.setItem('ufrgs_selected_semester', semester)
+  },
+
   _getScopedKey(baseKey, courseCode = null) {
     const code = (courseCode || curriculumService.getSelectedCourse() || 'CIC').toUpperCase()
     return `${baseKey}_${code}`
@@ -167,7 +200,7 @@ export const dataService = {
       rawDate = academicData.last_updated[selectedCode] || academicData.last_updated['CIC'] || Object.values(academicData.last_updated)[0]
     }
     if (!rawDate) {
-      rawDate = academicData.last_updated || '2026/2'
+      rawDate = academicData.last_updated || this.getCurrentSemester()
     }
     if (typeof rawDate === 'string') {
       if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(rawDate)) {
@@ -188,7 +221,8 @@ export const dataService = {
 
   getCourseObservation(courseCode, semester = null) {
     if (!courseCode) return null
-    const targetSemester = semester || curriculumService.selectedSemesterRef?.value || '2026/2'
+    const equivalentNote = this._getEquivalentCourseNote(courseCode)
+    const targetSemester = semester || this.getCurrentSemester()
     const turmas = this.getTurmas().filter(t => (t.course_code === courseCode || t.course_id === courseCode) && (!semester || t.semester === targetSemester))
     const obsMap = new Map()
     turmas.forEach(t => {
@@ -196,21 +230,33 @@ export const dataService = {
         obsMap.set(t.section_code, t.observacao.trim())
       }
     })
-    if (obsMap.size === 0) return null
-    const uniqueObs = Array.from(new Set(obsMap.values()))
-    if (uniqueObs.length === 1) {
-      return uniqueObs[0]
+    let turmaObs = null
+    if (obsMap.size === 1) {
+      turmaObs = Array.from(new Set(obsMap.values()))[0]
+    } else if (obsMap.size > 1) {
+      const lines = []
+      obsMap.forEach((obs, section) => lines.push(`Turma ${section}: ${obs}`))
+      turmaObs = lines.join('\n')
     }
-    const lines = []
-    obsMap.forEach((obs, section) => {
-      lines.push(`Turma ${section}: ${obs}`)
+    if (equivalentNote && turmaObs) return `${equivalentNote}\n\n${turmaObs}`
+    return equivalentNote || turmaObs
+  },
+
+  // Nota fixa (independente das turmas importadas) para disciplinas com equivalência de
+  // modalidade cadastrada em EQUIVALENT_COURSE_CODES.
+  _getEquivalentCourseNote(courseCode) {
+    const equivalents = EQUIVALENT_COURSE_CODES[String(courseCode).toUpperCase()]
+    if (!equivalents || equivalents.length === 0) return null
+    const names = equivalents.map(code => {
+      const course = this.getCourseByCode(code)
+      return course ? `${code} - ${course.name}` : code
     })
-    return lines.join('\n')
+    return `Equivalente a: ${names.join(', ')}. Cursar uma dispensa a outra.`
   },
 
   getSectionObservation(courseCode, sectionCode, semester = null) {
     if (!courseCode || !sectionCode) return null
-    const targetSemester = semester || curriculumService.selectedSemesterRef?.value || '2026/2'
+    const targetSemester = semester || this.getCurrentSemester()
     const turma = this.getTurmas().find(t => (t.course_code === courseCode || t.course_id === courseCode) && t.section_code === sectionCode && (!semester || t.semester === targetSemester))
     if (turma && turma.observacao && typeof turma.observacao === 'string' && turma.observacao.trim()) {
       return turma.observacao.trim()
@@ -383,7 +429,7 @@ export const dataService = {
         course_code: currentCode,
         course_name: currentName,
         section_code: sectionCode,
-        semester: '2026/2',
+        semester: this.getCurrentSemester(),
         capacity: capacity,
         observacao: observacao,
         professor_name: profRaw.replace(/\n+/g, ' ').trim(),
@@ -398,7 +444,12 @@ export const dataService = {
     if (!raw) return []
     try {
       const parsed = JSON.parse(raw)
-      return Array.isArray(parsed) ? parsed : []
+      const codes = Array.isArray(parsed) ? parsed : []
+      const withEquivalents = new Set(codes)
+      codes.forEach(code => {
+        (EQUIVALENT_COURSE_CODES[code.toUpperCase()] || []).forEach(eq => withEquivalents.add(eq))
+      })
+      return [...withEquivalents]
     } catch (e) {
       return []
     }
@@ -425,6 +476,22 @@ export const dataService = {
   setSelectedCurriculum(key) {
     this._setItemScoped(STORAGE_KEYS.SELECTED_CURRICULUM, key)
   },
+  // Créditos obrigatórios x eletivos já concluídos, para os limiares min_credits_required/
+  // min_elective_credits_required (que são sobre "Créditos Obrigatórios"/"Créditos Eletivos" da
+  // grade oficial - ver comentário em curriculumService.js - não sobre créditos concluídos em geral).
+  getCompletedCreditsByType(courseCode = null) {
+    const selectedCourseCode = courseCode || curriculumService.getSelectedCourse() || 'CIC'
+    const mandatorySet = new Set(curriculumService.getCurriculumSubjects(selectedCourseCode).map(s => (s.code || s.id || '').toUpperCase()))
+    let mandatory = 0
+    let elective = 0
+    this.getCompletedCourses().forEach(code => {
+      const credits = this.getCourseCredits(code, selectedCourseCode)
+      if (mandatorySet.has(code.toUpperCase())) mandatory += credits
+      else elective += credits
+    })
+    return { mandatory, elective }
+  },
+
   getEligibleCourses(courseCode = null) {
     const selectedCourseCode = courseCode || curriculumService.getSelectedCourse() || 'CIC'
     const completedSet = new Set(this.getCompletedCourses())
@@ -432,24 +499,24 @@ export const dataService = {
 
     const currSubjects = curriculumService.getCurriculumSubjects(selectedCourseCode)
     const currSubjectCodes = new Set(currSubjects.map(s => (s.code || s.id || '').toUpperCase()))
+    const allCourseCodes = new Set(allCourses.map(c => (c.code || '').toUpperCase()))
 
-    let totalCompletedCredits = 0
-    completedSet.forEach(code => {
-      const c = this.getCourseByCode(code)
-      if (c) totalCompletedCredits += (c.credits || 0)
-    })
+    const { mandatory: totalCompletedCredits, elective: totalCompletedElectiveCredits } = this.getCompletedCreditsByType(selectedCourseCode)
 
     return allCourses.filter(course => {
       if (completedSet.has(course.code)) return false
       if ((course.min_credits_required || 0) > totalCompletedCredits) return false
+      if ((course.min_elective_credits_required || 0) > totalCompletedElectiveCredits) return false
 
       const prereqs = course.prerequisites || []
       const allPrereqsMet = prereqs.every(p => {
         const upper = (p || '').toUpperCase()
         if (completedSet.has(upper)) return true
-        // Se o pré-requisito não faz parte da grade curricular obrigatória do curso atual
-        // (por ex., MAT02219 para alunos de ECP), não deve bloquear a elegibilidade da disciplina eletiva
-        if (!currSubjectCodes.has(upper)) return true
+        // Só ignora o pré-requisito se ele nem existir no catálogo do curso atual (ex.: código
+        // de grade obrigatória de outro currículo). Se for uma disciplina real daqui - obrigatória
+        // OU eletiva - e não tiver sido concluída, bloqueia sim (antes só checava obrigatórias,
+        // deixando pré-requisito eletiva->eletiva passar batido).
+        if (!currSubjectCodes.has(upper) && !allCourseCodes.has(upper)) return true
         return false
       })
       return allPrereqsMet
@@ -469,6 +536,34 @@ export const dataService = {
   saveDesiredCourses(list) {
     this._setItemScoped(STORAGE_KEYS.DESIRED_COURSES, JSON.stringify(list))
   },
+
+  // Troca temporariamente a lista de disciplinas desejadas (ex.: preview de horário de um
+  // semestre futuro do plano de formatura), guardando a lista atual para poder restaurá-la depois.
+  // Chamadas repetidas não sobrescrevem o backup - só a primeira, para não perder a lista original.
+  previewDesiredCourses(list) {
+    if (!this._getItemScoped(STORAGE_KEYS.DESIRED_COURSES_BACKUP)) {
+      this._setItemScoped(STORAGE_KEYS.DESIRED_COURSES_BACKUP, JSON.stringify(this.getDesiredCourses()))
+    }
+    this.saveDesiredCourses(list)
+  },
+
+  hasDesiredCoursesBackup() {
+    return Boolean(this._getItemScoped(STORAGE_KEYS.DESIRED_COURSES_BACKUP))
+  },
+
+  restoreDesiredCoursesBackup() {
+    const raw = this._getItemScoped(STORAGE_KEYS.DESIRED_COURSES_BACKUP)
+    if (!raw) return false
+    try {
+      const parsed = JSON.parse(raw)
+      this.saveDesiredCourses(Array.isArray(parsed) ? parsed : [])
+    } catch (e) {
+      this.saveDesiredCourses([])
+    }
+    this._setItemScoped(STORAGE_KEYS.DESIRED_COURSES_BACKUP, '')
+    return true
+  },
+
   getRestrictions() {
     const raw = this._getItemScoped(STORAGE_KEYS.RESTRICTIONS)
     if (!raw) return []
@@ -513,5 +608,114 @@ export const dataService = {
 
   saveSavedSchedules(list) {
     this._setItemScoped(STORAGE_KEYS.SAVED_SCHEDULES, JSON.stringify(list))
+  },
+  getCreditLimit() {
+    const raw = this._getItemScoped(STORAGE_KEYS.CREDIT_LIMIT)
+    const n = parseInt(raw, 10)
+    return Number.isFinite(n) && n > 0 ? n : 24
+  },
+
+  saveCreditLimit(limit) {
+    this._setItemScoped(STORAGE_KEYS.CREDIT_LIMIT, String(limit))
+  },
+
+  getPlanPreferences() {
+    const raw = this._getItemScoped(STORAGE_KEYS.PLAN_PREFERENCES)
+    if (!raw) return { ...DEFAULT_PLAN_PREFERENCES }
+    try {
+      const parsed = JSON.parse(raw)
+      return { ...DEFAULT_PLAN_PREFERENCES, ...(parsed && typeof parsed === 'object' ? parsed : {}) }
+    } catch (e) {
+      return { ...DEFAULT_PLAN_PREFERENCES }
+    }
+  },
+
+  savePlanPreferences(prefs) {
+    this._setItemScoped(STORAGE_KEYS.PLAN_PREFERENCES, JSON.stringify(prefs))
+  },
+
+  getFrozenCourses() {
+    const raw = this._getItemScoped(STORAGE_KEYS.FROZEN_COURSES)
+    if (!raw) return {}
+    try {
+      const parsed = JSON.parse(raw)
+      return (parsed && typeof parsed === 'object') ? parsed : {}
+    } catch (e) {
+      return {}
+    }
+  },
+
+  saveFrozenCourses(frozen) {
+    this._setItemScoped(STORAGE_KEYS.FROZEN_COURSES, JSON.stringify(frozen))
+  },
+
+  getGraduationPlan() {
+    const raw = this._getItemScoped(STORAGE_KEYS.GRADUATION_PLAN)
+    if (!raw) return null
+    try {
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : null
+    } catch (e) {
+      return null
+    }
+  },
+
+  saveGraduationPlan(semesters) {
+    this._setItemScoped(STORAGE_KEYS.GRADUATION_PLAN, JSON.stringify(semesters))
+  },
+
+  // Mapa esparso { semIndex: limite } - só guarda os semestres com limite diferente do padrão global.
+  getSemesterCreditLimits() {
+    const raw = this._getItemScoped(STORAGE_KEYS.SEMESTER_CREDIT_LIMITS)
+    if (!raw) return {}
+    try {
+      const parsed = JSON.parse(raw)
+      return (parsed && typeof parsed === 'object') ? parsed : {}
+    } catch (e) {
+      return {}
+    }
+  },
+
+  saveSemesterCreditLimits(map) {
+    this._setItemScoped(STORAGE_KEYS.SEMESTER_CREDIT_LIMITS, JSON.stringify(map))
+  },
+
+  getSavedGraduationPlans() {
+    const raw = this._getItemScoped(STORAGE_KEYS.SAVED_GRADUATION_PLANS)
+    if (!raw) return []
+    try {
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : []
+    } catch (e) {
+      return []
+    }
+  },
+
+  saveSavedGraduationPlans(list) {
+    this._setItemScoped(STORAGE_KEYS.SAVED_GRADUATION_PLANS, JSON.stringify(list))
+  },
+
+  getElectiveCatalog(courseCode = null) {
+    const code = courseCode || curriculumService.getSelectedCourse()
+    const mandatorySet = new Set(curriculumService.getCurriculumSubjects(code).map(s => s.code.toUpperCase()))
+    return this.getAllCourses(code).filter(c => c.code && !mandatorySet.has(c.code.toUpperCase()))
+  },
+
+  setElectiveSemester(code, credits, semIndex = null) {
+    const semesters = (this.getGraduationPlan() || []).map(sem => [...sem])
+    for (const sem of semesters) {
+      const i = sem.findIndex(c => c.toUpperCase() === code.toUpperCase())
+      if (i !== -1) sem.splice(i, 1)
+    }
+    if (semIndex !== null && semIndex !== undefined) {
+      while (semesters.length <= semIndex) semesters.push([])
+      const sem = semesters[semIndex]
+      const placeholderIdx = sem.findIndex(c => c === `ELETIVA-${credits}`)
+      if (placeholderIdx !== -1) sem[placeholderIdx] = code
+      else sem.push(code)
+    }
+    const trimmed = semesters.filter(sem => sem.length > 0)
+    this.saveGraduationPlan(trimmed)
+    return trimmed
   }
 }

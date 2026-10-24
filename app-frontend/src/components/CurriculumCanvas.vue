@@ -7,6 +7,7 @@ import { curriculumService } from '../services/curriculumService'
 
 import { calculateSubjectStatuses } from '../composables/useCurriculumStatus'
 import { matchCourse } from '../utils/searchUtils'
+import { getCourseCampus } from '../data/courseCampus'
 
 const props = defineProps({
   studentId: {
@@ -189,8 +190,28 @@ const handlePdfUpload = async (event) => {
   }
 }
 
+const completedElectiveCredits = (completedList) => {
+  const mandatoryCodes = new Set(rawSubjects.value.map(s => (s.code || s.id || '').toUpperCase()))
+  return completedList.reduce((sum, code) => {
+    if (mandatoryCodes.has(String(code).toUpperCase())) return sum
+    return sum + dataService.getCourseCredits(code, curriculumService.getSelectedCourse())
+  }, 0)
+}
+
+const completedMandatoryCredits = (completedList) => {
+  const completedSet = new Set(completedList.map(c => String(c).toUpperCase()))
+  return rawSubjects.value.reduce((sum, s) => {
+    return completedSet.has(String(s.code || s.id).toUpperCase()) ? sum + (s.credits || 0) : sum
+  }, 0)
+}
+
+// Usados na tooltip pra explicar bloqueios por limiar de créditos (min_credits_required /
+// min_elective_credits_required), que não aparecem na lista de pré-requisitos.
+const currentMandatoryCredits = computed(() => completedMandatoryCredits(isEditMode.value ? tempCompletedSubjectIds.value : completedSubjectIds.value))
+const currentElectiveCreditsTotal = computed(() => completedElectiveCredits(isEditMode.value ? tempCompletedSubjectIds.value : completedSubjectIds.value))
+
 const updateGridStatuses = (completedList) => {
-  const statuses = calculateSubjectStatuses(rawSubjects.value, completedList)
+  const statuses = calculateSubjectStatuses(rawSubjects.value, completedList, completedElectiveCredits(completedList))
   subjectsWithCoords.value = subjectsWithCoords.value.map(s => {
     const st = statuses[s.id] || 'blocked'
     return {
@@ -231,7 +252,7 @@ const setupLayout = () => {
     semestersGroups[sem].push(subject)
   })
 
-  const statuses = calculateSubjectStatuses(rawSubjects.value, completedSubjectIds.value)
+  const statuses = calculateSubjectStatuses(rawSubjects.value, completedSubjectIds.value, completedElectiveCredits(completedSubjectIds.value))
   maxSemester.value = maxSem
 
   let maxRows = 0
@@ -399,14 +420,10 @@ const updateHighlights = () => {
     return
   }
 
-  const prereqCodes = new Set()
+  const relatedIds = new Set()
   if (selectedId) {
-    const selectedSubject = subjectsWithCoords.value.find(s => s.id === selectedId)
-    if (selectedSubject && selectedSubject.prerequisites) {
-      selectedSubject.prerequisites.forEach(code => {
-        prereqCodes.add(code.toLowerCase())
-      })
-    }
+    relatedIds.add(selectedId)
+    getPredecessors(selectedId).forEach(id => relatedIds.add(id))
   }
 
   subjectsWithCoords.value.forEach(s => {
@@ -415,9 +432,7 @@ const updateHighlights = () => {
     let newDimmed = false
 
     if (selectedId) {
-      const isPrereq = prereqCodes.has(s.code.toLowerCase()) || prereqCodes.has(s.id.toLowerCase())
-      const isSelected = s.id === selectedId
-      const isRelated = isSelected || isPrereq
+      const isRelated = relatedIds.has(s.id)
       newHighlighted = isRelated && matchesSearch
       newDimmed = !isRelated || !matchesSearch
     } else {
@@ -431,7 +446,7 @@ const updateHighlights = () => {
 
   if (selectedId) {
     connections.value.forEach(conn => {
-      if (conn.targetId === selectedId) {
+      if (relatedIds.has(conn.sourceId) && relatedIds.has(conn.targetId)) {
         newActive.add(conn.id)
       }
     })
@@ -615,9 +630,15 @@ const miniViewportRect = computed(() => {
   <v-container fluid class="pa-0 fill-height d-flex flex-column">
     <!-- Toolbar -->
     <v-card class="mx-4 mt-2 mb-4 pa-4 rounded-xl shadow-premium" elevation="2">
+      <div class="d-flex align-center ga-3 mb-3">
+        <v-icon icon="mdi-sitemap" color="primary" size="x-large"></v-icon>
+        <span class="text-h4 font-weight-bold">Matriz Curricular</span>
+      </div>
+      <v-divider class="mb-4"></v-divider>
+
       <v-row align="center" class="mb-2" no-gutters>
         <!-- Legenda -->
-        <v-col cols="12" md="5" class="d-flex flex-wrap align-center justify-start gap-4 mb-2 mb-md-0">
+        <v-col cols="12" md="5" class="d-flex flex-wrap align-center justify-start ga-4 mb-2 mb-md-0">
           <div class="d-flex align-center mr-4">
             <span class="legend-color legend-completed mr-2"></span>
             <span class="text-caption font-weight-medium">Concluída</span>
@@ -633,7 +654,7 @@ const miniViewportRect = computed(() => {
         </v-col>
 
         <!-- Ações do Aluno e Edição -->
-        <v-col cols="12" md="7" class="d-flex justify-md-end justify-start align-center gap-2 flex-wrap">
+        <v-col cols="12" md="7" class="d-flex justify-md-end justify-start align-center ga-2 flex-wrap">
           <input
             type="file"
             ref="pdfInputRef"
@@ -703,7 +724,7 @@ const miniViewportRect = computed(() => {
       <!-- Linha Inferior: Controles de Visualização (a mais próxima do gráfico) -->
       <v-divider class="my-2"></v-divider>
       <v-row align="center" no-gutters>
-        <v-col cols="12" class="d-flex justify-end align-center gap-2 flex-wrap">
+        <v-col cols="12" class="d-flex justify-end align-center ga-2 flex-wrap">
           <v-btn-group variant="outlined" density="compact" color="primary" class="rounded-lg mr-2">
             <v-btn
               :variant="canvasViewMode === 'canvas' ? 'flat' : 'outlined'"
@@ -785,20 +806,20 @@ const miniViewportRect = computed(() => {
             </v-tab>
           </v-tabs>
 
-          <div v-if="subjectsBySemester[Number(selectedSemesterTab)] && subjectsBySemester[Number(selectedSemesterTab)].length > 0" class="d-flex flex-column gap-3">
+          <div v-if="subjectsBySemester[Number(selectedSemesterTab)] && subjectsBySemester[Number(selectedSemesterTab)].length > 0" class="d-flex flex-column ga-3">
             <v-card
               v-for="item in subjectsBySemester[Number(selectedSemesterTab)]"
               :key="item.id || item.code"
               variant="outlined"
-              class="pa-4 rounded-xl d-flex flex-column gap-2 transition-swing cursor-pointer"
+              class="pa-4 rounded-xl d-flex flex-column ga-2 transition-swing cursor-pointer"
               :class="[
                 isEditMode && tempCompletedSubjectIds.includes(item.code) ? 'border-success bg-emerald' : '',
                 !isEditMode && selectedSubjectId === item.code ? 'border-primary bg-surface-light' : ''
               ]"
               @click="isEditMode ? toggleSubjectCompletion(item) : selectSubject(item.id)"
             >
-              <div class="d-flex justify-space-between align-center flex-wrap gap-2">
-                <div class="d-flex align-center gap-2">
+              <div class="d-flex justify-space-between align-center flex-wrap ga-2">
+                <div class="d-flex align-center ga-2">
                   <v-chip size="small" :color="getStatusConfig(getSubjectStatus(item)).color" variant="flat" class="font-weight-bold">
                     <v-icon :icon="getStatusConfig(getSubjectStatus(item)).icon" start size="14"></v-icon>
                     {{ getStatusConfig(getSubjectStatus(item)).badge }}
@@ -822,23 +843,34 @@ const miniViewportRect = computed(() => {
                   </span>
                 </div>
                 <v-chip size="small" variant="tonal" color="secondary" class="font-weight-bold">
-                  {{ item.credits }} créditos
+                  {{ item.credits || 4 }} créditos{{ item.credits ? '' : ' (estimado)' }}
                 </v-chip>
               </div>
 
               <div class="font-weight-bold text-h6">{{ item.name }}</div>
 
-              <div v-if="dataService.getCourseObservation(item.code || item.id)" class="text-caption text-warning d-flex align-start gap-1 mt-1 font-weight-medium" style="white-space: pre-line;">
+              <div v-if="dataService.getCourseObservation(item.code || item.id)" class="text-caption text-warning d-flex align-start ga-1 mt-1 font-weight-medium" style="white-space: pre-line;">
                 <v-icon size="16" color="warning" class="mr-1 mt-1">mdi-information-outline</v-icon>
                 <span><strong>Observações:</strong><br>{{ dataService.getCourseObservation(item.code || item.id) }}</span>
               </div>
 
-              <div v-if="item.prerequisites && item.prerequisites.length > 0" class="text-caption text-medium-emphasis d-flex align-center flex-wrap gap-1 mt-1">
+              <div v-if="item.prerequisites && item.prerequisites.length > 0" class="text-caption text-medium-emphasis d-flex align-center flex-wrap ga-1 mt-1">
                 <v-icon size="14" class="mr-1">mdi-link</v-icon>
                 <strong>Pré-requisitos:</strong>
                 <v-chip v-for="req in item.prerequisites" :key="req" size="x-small" variant="outlined" class="font-weight-medium">
                   {{ req }}
                 </v-chip>
+              </div>
+
+              <div v-if="item.min_credits_required || item.min_elective_credits_required" class="text-caption d-flex flex-column ga-1 mt-1">
+                <div v-if="item.min_credits_required" :class="currentMandatoryCredits >= item.min_credits_required ? 'text-success' : 'text-error'">
+                  <v-icon size="14" class="mr-1">mdi-counter</v-icon>
+                  Exige {{ item.min_credits_required }} créditos obrigatórios cursados (você tem {{ currentMandatoryCredits }})
+                </div>
+                <div v-if="item.min_elective_credits_required" :class="currentElectiveCreditsTotal >= item.min_elective_credits_required ? 'text-success' : 'text-error'">
+                  <v-icon size="14" class="mr-1">mdi-counter</v-icon>
+                  Exige {{ item.min_elective_credits_required }} créditos eletivos cursados (você tem {{ currentElectiveCreditsTotal }})
+                </div>
               </div>
 
               <!-- Indicador visual de clique no Modo Edição -->
@@ -938,6 +970,19 @@ const miniViewportRect = computed(() => {
                   </marker>
                 </defs>
 
+                <!-- Linhas base de pré-requisitos (sempre visíveis) -->
+                <path
+                  v-for="conn in connections"
+                  :key="`bg-${conn.id}`"
+                  :d="conn.path"
+                  fill="none"
+                  stroke="#9E9E9E"
+                  stroke-width="1.5"
+                  :opacity="selectedSubjectId || searchQuery.trim() ? 0.12 : 0.45"
+                  marker-end="url(#arrow-default)"
+                  class="base-path"
+                />
+
                 <!-- Linhas ativas (Destaques ao selecionar) -->
                 <path
                   v-for="conn in activeConnectionPaths"
@@ -1005,7 +1050,6 @@ const miniViewportRect = computed(() => {
                         size="14"
                         color="warning"
                         class="ml-1"
-                        @click.stop
                       >
                         mdi-information-outline
                       </v-icon>
@@ -1060,13 +1104,16 @@ const miniViewportRect = computed(() => {
                       <strong>Semestre Recomendado:</strong> {{ s.semester }}º
                     </div>
                     <div class="text-caption mb-1">
-                      <strong>Créditos:</strong> {{ s.credits || 4 }}
+                      <strong>Créditos:</strong> {{ s.credits || 4 }}{{ s.credits ? '' : ' (estimado)' }}
                     </div>
                     <div class="text-caption mb-1">
                       <strong>Carga Horária:</strong> {{ getWorkload(s) }}
                     </div>
+                    <div v-if="getCourseCampus(s.code)" class="text-caption mb-1">
+                      <strong>Câmpus:</strong> {{ getCourseCampus(s.code) }}
+                    </div>
                     <div class="text-caption">
-                      <strong>Situação:</strong> 
+                      <strong>Situação:</strong>
                       <span :class="`text-${getStatusConfig(s.status).color} font-weight-bold`">&nbsp;{{ getStatusConfig(s.status).badge }}</span>
                     </div>
 
@@ -1079,6 +1126,18 @@ const miniViewportRect = computed(() => {
                       <ul class="pl-4 text-caption">
                         <li v-for="prereq in s.prerequisites" :key="prereq">
                           {{ prereq }}
+                        </li>
+                      </ul>
+                    </div>
+
+                    <div v-if="s.min_credits_required || s.min_elective_credits_required" class="mt-2 pt-1 border-top-thin">
+                      <div class="text-caption font-weight-bold mb-1">Limiar de créditos:</div>
+                      <ul class="pl-4 text-caption">
+                        <li v-if="s.min_credits_required" :class="currentMandatoryCredits >= s.min_credits_required ? 'text-success' : 'text-error'">
+                          {{ s.min_credits_required }} créditos obrigatórios cursados (você tem {{ currentMandatoryCredits }})
+                        </li>
+                        <li v-if="s.min_elective_credits_required" :class="currentElectiveCreditsTotal >= s.min_elective_credits_required ? 'text-success' : 'text-error'">
+                          {{ s.min_elective_credits_required }} créditos eletivos cursados (você tem {{ currentElectiveCreditsTotal }})
                         </li>
                       </ul>
                     </div>
@@ -1141,7 +1200,7 @@ const miniViewportRect = computed(() => {
     <v-dialog v-model="showPdfModal" max-width="620">
       <v-card class="rounded-xl pa-6" elevation="10">
         <div class="d-flex align-center justify-space-between mb-4">
-          <div class="d-flex align-center gap-3">
+          <div class="d-flex align-center ga-3">
             <v-avatar color="red-darken-2" size="44">
               <v-icon color="white">mdi-file-document-outline</v-icon>
             </v-avatar>
@@ -1219,10 +1278,6 @@ const miniViewportRect = computed(() => {
 
 .shadow-premium {
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.05) !important;
-}
-
-.gap-4 {
-  gap: 16px;
 }
 
 /* Viewport and Canvas Styles */
@@ -1319,10 +1374,6 @@ const miniViewportRect = computed(() => {
 .bg-amber {
   background: linear-gradient(135deg, rgba(251, 192, 45, 0.05) 0%, rgba(251, 192, 45, 0.02) 100%) !important;
 }
-.bg-error-suttle {
-  background: linear-gradient(135deg, rgba(244, 67, 54, 0.05) 0%, rgba(244, 67, 54, 0.02) 100%) !important;
-}
-
 /* Glow effect for active elements */
 .active-border {
   box-shadow: 0 0 12px rgba(var(--v-theme-primary), 0.4) !important;
@@ -1330,6 +1381,10 @@ const miniViewportRect = computed(() => {
 
 .is-highlighted .subject-inner-card {
   box-shadow: 0 4px 15px rgba(var(--v-theme-primary), 0.1) !important;
+}
+
+.base-path {
+  transition: opacity 0.3s ease;
 }
 
 /* Active Arrow with Dashed Animation */

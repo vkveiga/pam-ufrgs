@@ -37,11 +37,7 @@ const open = (gradeObj, turmasList = null, restrictionsList = null, options = {}
     if (c.id) allCoursesMap[c.id.toUpperCase()] = c
   })
 
-  let totalCompletedCredits = 0
-  completedCodes.forEach(code => {
-    const c = allCoursesMap[code]
-    if (c) totalCompletedCredits += (c.credits || 0)
-  })
+  const { mandatory: totalCompletedCredits, elective: totalCompletedElectiveCredits } = dataService.getCompletedCreditsByType(curriculumService.selectedCourseRef.value)
 
   // 3. Get course codes already in targetGradeObj
   const existingItems = targetGradeObj.value?.items || []
@@ -62,18 +58,30 @@ const open = (gradeObj, turmasList = null, restrictionsList = null, options = {}
     }
 
     const courseInfo = allCoursesMap[code] || dataService.getCourseByCode(code) || {}
+
+    // Em vez de descartar eletivas com pré-requisito/limiar de créditos pendente, elas são
+    // mantidas na lista (jogadas pro final, greyed-out) com o motivo - ver ineligibleReason.
+    const ineligibleParts = []
     if ((courseInfo.min_credits_required || 0) > totalCompletedCredits) {
-      return
+      ineligibleParts.push(`exige ${courseInfo.min_credits_required} créditos obrigatórios cursados (você tem ${totalCompletedCredits})`)
+    }
+    if ((courseInfo.min_elective_credits_required || 0) > totalCompletedElectiveCredits) {
+      ineligibleParts.push(`exige ${courseInfo.min_elective_credits_required} créditos eletivos cursados (você tem ${totalCompletedElectiveCredits})`)
     }
     const prereqs = courseInfo.prerequisites || []
-    if (prereqs.length > 0 && !prereqs.every(p => {
+    const missingPrereqs = prereqs.filter(p => {
       const upper = (p || '').toUpperCase()
-      if (completedCodes.has(upper)) return true
-      if (!mandatoryCodes.has(upper)) return true
-      return false
-    })) {
-      return
+      if (completedCodes.has(upper)) return false
+      // Só considera pendente se o pré-requisito existir no catálogo do curso atual (obrigatória
+      // ou eletiva) - mesma correção aplicada em dataService.getEligibleCourses e
+      // GraduationPlan.isElectiveEligible. Antes só olhava mandatoryCodes, deixando pré-requisito
+      // eletiva->eletiva passar batido mesmo sem a eletiva-base cursada.
+      return mandatoryCodes.has(upper) || Boolean(allCoursesMap[upper])
+    })
+    if (missingPrereqs.length > 0) {
+      ineligibleParts.push(`pré-requisito(s) pendente(s): ${missingPrereqs.join(', ')}`)
     }
+    const ineligibleReason = ineligibleParts.length ? ineligibleParts.join('; ') : null
 
     // Check conflict with hard blocks
     if (scheduleGeneratorService.sectionViolatesHardBlock(t, hardBlocks)) {
@@ -103,6 +111,7 @@ const open = (gradeObj, turmasList = null, restrictionsList = null, options = {}
           code,
           name: t.course_name || courseInfo.name || code,
           credits: courseInfo.credits || t.credits || 4,
+          ineligibleReason,
           sections: []
         }
       }
@@ -110,7 +119,12 @@ const open = (gradeObj, turmasList = null, restrictionsList = null, options = {}
     }
   })
 
-  compatibleCoursesList.value = Object.values(courseSectionsMap).sort((a, b) => a.name.localeCompare(b.name))
+  compatibleCoursesList.value = Object.values(courseSectionsMap).sort((a, b) => {
+    if (Boolean(a.ineligibleReason) !== Boolean(b.ineligibleReason)) {
+      return a.ineligibleReason ? 1 : -1
+    }
+    return a.name.localeCompare(b.name)
+  })
   isOpen.value = true
 }
 
@@ -154,8 +168,8 @@ defineExpose({
 <template>
   <v-dialog v-model="isOpen" max-width="850" scrollable>
     <v-card class="rounded-xl border-thin">
-      <v-card-title class="pa-5 bg-surface-light border-bottom d-flex align-center justify-space-between flex-wrap gap-2">
-        <div class="d-flex align-center gap-3">
+      <v-card-title class="pa-5 bg-surface-light border-bottom d-flex align-center justify-space-between flex-wrap ga-2">
+        <div class="d-flex align-center ga-3">
           <v-icon icon="mdi-star-plus-outline" color="warning" size="large"></v-icon>
           <div>
             <div class="text-h6 font-weight-bold">Sugestões de Eletivas Compatíveis</div>
@@ -169,7 +183,7 @@ defineExpose({
 
       <v-card-text class="pa-5">
         <!-- Filtros e Busca -->
-        <div class="d-flex flex-column flex-md-row gap-3 mb-5 align-center justify-space-between">
+        <div class="d-flex flex-column flex-md-row ga-3 mb-5 align-center justify-space-between">
           <v-text-field
             v-model="searchQuery"
             placeholder="Buscar eletiva pelo nome ou código..."
@@ -208,16 +222,17 @@ defineExpose({
           </div>
         </div>
 
-        <div v-else class="d-flex flex-column gap-4">
+        <div v-else class="d-flex flex-column ga-4">
           <v-card
             v-for="course in filteredCourses"
             :key="course.code"
             variant="outlined"
             class="rounded-xl border-thin bg-surface transition-swing"
+            :class="{ 'opacity-60': course.ineligibleReason }"
           >
             <v-card-item class="pa-4 pb-2">
               <template v-slot:title>
-                <div class="d-flex align-center justify-space-between flex-wrap gap-2">
+                <div class="d-flex align-center justify-space-between flex-wrap ga-2">
                   <span class="text-subtitle-1 font-weight-bold d-inline-flex align-center">
                     {{ course.code }} - {{ course.name }}
                     <v-icon
@@ -241,17 +256,21 @@ defineExpose({
             </v-card-item>
 
             <v-card-text class="px-4 pb-4 pt-2">
+              <div v-if="course.ineligibleReason" class="text-caption text-warning font-weight-medium d-flex align-start ga-1 mb-3">
+                <v-icon icon="mdi-lock-outline" size="small" class="mr-1 mt-1"></v-icon>
+                <span>Você ainda não pode selecionar esta eletiva: {{ course.ineligibleReason }}.</span>
+              </div>
               <div class="text-caption text-medium-emphasis mb-2 font-weight-medium">
                 Turmas disponíveis compatíveis com a grade:
               </div>
-              <div class="d-flex flex-column gap-2">
+              <div class="d-flex flex-column ga-2">
                 <div
                   v-for="section in course.sections"
                   :key="section.id"
-                  class="d-flex align-center justify-space-between flex-wrap gap-3 pa-3 rounded-lg border bg-surface-light"
+                  class="d-flex align-center justify-space-between flex-wrap ga-3 pa-3 rounded-lg border bg-surface-light"
                 >
                   <div>
-                    <div class="font-weight-bold text-body-2 d-flex align-center flex-wrap gap-1">
+                    <div class="font-weight-bold text-body-2 d-flex align-center flex-wrap ga-1">
                       <span>Turma {{ section.section_code || section.section_id }}</span>
                       <v-icon
                         v-if="section.observacao || dataService.getSectionObservation(course.code, section.section_code)"
@@ -272,11 +291,11 @@ defineExpose({
                         (Prof. {{ section.professor_name || 'A definir' }})
                       </span>
                     </div>
-                    <div class="text-caption text-primary font-weight-medium d-flex align-center gap-1 mt-1">
+                    <div class="text-caption text-primary font-weight-medium d-flex align-center ga-1 mt-1">
                       <v-icon icon="mdi-clock-outline" size="small"></v-icon>
                       {{ formatSectionTimes(section) }}
                     </div>
-                    <div v-if="section.observacao || dataService.getSectionObservation(course.code, section.section_code)" class="text-caption text-warning font-weight-medium d-flex align-start gap-1 mt-1" style="white-space: pre-line;">
+                    <div v-if="section.observacao || dataService.getSectionObservation(course.code, section.section_code)" class="text-caption text-warning font-weight-medium d-flex align-start ga-1 mt-1" style="white-space: pre-line;">
                       <v-icon icon="mdi-information-outline" size="small" class="mr-1 mt-1"></v-icon>
                       <span><strong>Observações:</strong><br>{{ section.observacao || dataService.getSectionObservation(course.code, section.section_code) }}</span>
                     </div>
@@ -288,9 +307,10 @@ defineExpose({
                     size="small"
                     prepend-icon="mdi-bookmark-plus-outline"
                     class="rounded-lg font-weight-bold text-none"
+                    :disabled="Boolean(course.ineligibleReason)"
                     @click="handleAddSection(course, section)"
                   >
-                    {{ isSavedGrade ? 'Adicionar à Grade Salva' : 'Salvar grade e adicionar eletiva' }}
+                    {{ isSavedGrade ? 'Adicionar à Grade Salva' : 'Adicionar Eletiva' }}
                   </v-btn>
                 </div>
               </div>

@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted, ref, computed, reactive, watch } from 'vue'
 import { useDisplay, useTheme } from 'vuetify'
-import { dataService } from './services/dataService'
+import { dataService, escapeHtml } from './services/dataService'
 import { scheduleGeneratorService } from './services/scheduleGeneratorService'
 import { curriculumService } from './services/curriculumService'
 import ElectiveSuggestionsModal from './components/ElectiveSuggestionsModal.vue'
@@ -35,6 +35,8 @@ const filterInterCampus = ref(true)
 const loading = ref(false)
 const error = ref('')
 const conflictReasons = ref([])
+const unavailableReasons = ref([])
+const restrictedReasons = ref([])
 
 const extractCampus = (roomStr) => {
   if (!roomStr || typeof roomStr !== 'string') return 'Não Informado'
@@ -302,6 +304,9 @@ const loadSchedules = async () => {
   loading.value = true
   error.value = ''
   conflictReasons.value = []
+  unavailableReasons.value = []
+  restrictedReasons.value = []
+  compareSelection.value = []
 
   try {
     const selectedCourses = dataService.getDesiredCourses()
@@ -313,7 +318,7 @@ const loadSchedules = async () => {
     const selectedCourseCodesSet = new Set((selectedCourses || []).map(c => c.code || c.id || c))
     const allTurmas = dataService.getTurmas()
     const turmas = allTurmas.filter(t => {
-      const semMatch = t.semester === '2026/2'
+      const semMatch = t.semester === dataService.getCurrentSemester()
       const isSelected = selectedCourseCodesSet.has(t.course_code) || selectedCourseCodesSet.has(t.course_id)
       const disciplineMatch = isSelected || courseCodesSet.has(t.course_code) || courseCodesSet.has(t.course_id)
       const currMatch = curriculumService.matchesSelectedCurriculum(t.curriculums, selectedCourseCode)
@@ -326,6 +331,10 @@ const loadSchedules = async () => {
       if (c.id) courseNameMap[c.id] = c.name
     })
 
+    // Cede o main thread antes da busca síncrona pesada, senão a barra de loading
+    // nunca chega a pintar na tela (fica tudo travado até o resultado sair).
+    await new Promise(resolve => setTimeout(resolve, 0))
+
     const raw = scheduleGeneratorService.generateRankedSchedules({
       selectedCourses,
       restrictions,
@@ -333,8 +342,19 @@ const loadSchedules = async () => {
       limit: 200
     })
     if (raw.length === 0) {
-      const diag = scheduleGeneratorService.diagnoseConflicts(selectedCourses, turmas, restrictions)
-      conflictReasons.value = diag.reasons
+      // Códigos com turma neste período só do OUTRO currículo - separa "sem turma cadastrada em
+      // lugar nenhum" (normal pra semestre futuro) de "turma existe mas restrita ao outro
+      // currículo" (situação real do período atual, vale conferir no Portal do Aluno).
+      const otherCourseCode = curriculumService.normalizeCurriculumCode(selectedCourseCode) === 'ECP' ? 'CIC' : 'ECP'
+      const otherCurriculumCodes = new Set(
+        dataService.getTurmas(otherCourseCode)
+          .filter(t => t.semester === dataService.getCurrentSemester())
+          .map(t => (t.course_code || t.course_id || '').toUpperCase())
+      )
+      const diag = scheduleGeneratorService.diagnoseConflicts(selectedCourses, turmas, restrictions, otherCurriculumCodes)
+      conflictReasons.value = diag.conflictReasons
+      unavailableReasons.value = diag.unavailableReasons
+      restrictedReasons.value = diag.restrictedReasons
     }
     allScheduleOptions.value = raw.map((option, gi) => {
       const flatItems = []
@@ -476,8 +496,7 @@ const openElectivesModal = (gradeObj) => {
 
 const onAddElectiveSection = ({ gradeObj, section, course }) => {
   if (!gradeObj || !section) return
-  const newGrade = JSON.parse(JSON.stringify(gradeObj))
-  if (!newGrade.items) newGrade.items = []
+  if (!gradeObj.items) gradeObj.items = []
 
   const allCourses = dataService.getAllCourses()
   const courseNameMap = {}
@@ -488,7 +507,7 @@ const onAddElectiveSection = ({ gradeObj, section, course }) => {
 
   if (Array.isArray(section.schedules)) {
     section.schedules.forEach(sched => {
-      newGrade.items.push({
+      gradeObj.items.push({
         id: sched.id || (Date.now() + Math.random()),
         section_id: section.section_id || section.id,
         section_code: section.section_code || section.section_id,
@@ -515,8 +534,15 @@ const onAddElectiveSection = ({ gradeObj, section, course }) => {
     })
   }
 
-  const sortedItems = sortSchedule(newGrade.items)
-  newGrade.items = sortedItems
+  recomputeGradeLayout(gradeObj)
+  showSnackbar(`Eletiva "${course.code} - ${course.name}" adicionada à grade!`, 'success')
+}
+
+// Recalcula os campos derivados (ordenação, faixa de horário, agrupamento por dia) depois de
+// qualquer alteração em gradeObj.items - usado tanto ao adicionar quanto ao remover uma eletiva.
+const recomputeGradeLayout = (gradeObj) => {
+  const sortedItems = sortSchedule(gradeObj.items)
+  gradeObj.items = sortedItems
 
   let minStartMin = Infinity
   let maxEndMin = -Infinity
@@ -547,30 +573,20 @@ const onAddElectiveSection = ({ gradeObj, section, course }) => {
     }
   })
 
-  newGrade.groupedByDay = groupedByDay
-  newGrade.startHour = startHour
-  newGrade.endHour = endHour
-  newGrade.totalHeight = (endHour - startHour + 1) * HOUR_HEIGHT
-  const count = new Set(sortedItems.map(i => i.course_code || i.course_id)).size
-  newGrade.selected_course_count = count
+  gradeObj.groupedByDay = groupedByDay
+  gradeObj.startHour = startHour
+  gradeObj.endHour = endHour
+  gradeObj.totalHeight = (endHour - startHour + 1) * HOUR_HEIGHT
+  gradeObj.selected_course_count = new Set(sortedItems.map(i => i.course_code || i.course_id)).size
+}
 
-  const saved = dataService.getSavedSchedules()
-  const name = `Grade (${count} disciplinas, incl. Eletiva ${course.code || ''}) - ${new Date().toLocaleDateString('pt-BR')}`
-  const newSchedule = {
-    id: Date.now() + Math.random(),
-    name,
-    createdAt: new Date().toISOString(),
-    items: newGrade.items,
-    groupedByDay: newGrade.groupedByDay,
-    startHour: newGrade.startHour,
-    endHour: newGrade.endHour,
-    totalHeight: newGrade.totalHeight,
-    score: newGrade.score || 0,
-    selected_course_count: count
-  }
-  saved.push(newSchedule)
-  dataService.saveSavedSchedules(saved)
-  showSnackbar(`Grade salva em 'Grades Salvas' com a eletiva "${course.code} - ${course.name}" adicionada!`, 'success')
+const removeElectiveFromSchedule = (gradeObj, item) => {
+  if (!gradeObj || !item) return
+  const sectionId = item.section_id
+  const removedName = `${item.course_code} - ${item.course_name}`
+  gradeObj.items = (gradeObj.items || []).filter(i => i.section_id !== sectionId)
+  recomputeGradeLayout(gradeObj)
+  showSnackbar(`Eletiva "${removedName}" removida da grade.`, 'success')
 }
 
 const formatPrintRoom = (room) => {
@@ -593,7 +609,7 @@ const exportToPDF = (gradeObj, scheduleIndex) => {
   const printHourHeight = Math.min(56, Math.max(36, Math.floor(620 / numHours)))
   const printScaleY = printHourHeight / 60
   const printTotalHeight = numHours * printHourHeight
-  const semesterStr = gradeObj.semester || localStorage.getItem('ufrgs_selected_semester') || '2026/2'
+  const semesterStr = gradeObj.semester || dataService.getCurrentSemester()
   
   // 1. Generate the table rows for the summary (deduplicated across all courses and electives)
   const uniqueSectionsMap = new Map()
@@ -614,20 +630,20 @@ const exportToPDF = (gradeObj, scheduleIndex) => {
   uniqueSectionsMap.forEach(item => {
     // Unique list of schedule blocks for this course
     const timesList = (item.schedulesList || []).map(s => {
-      const cleanRoom = formatPrintRoom(s.room)
-      return `${s.day_of_week} das ${s.start_time?.substring(0, 5)} às ${s.end_time?.substring(0, 5)}${cleanRoom ? ` (${cleanRoom})` : ''}`
+      const cleanRoom = escapeHtml(formatPrintRoom(s.room))
+      return `${escapeHtml(s.day_of_week)} das ${s.start_time?.substring(0, 5)} às ${s.end_time?.substring(0, 5)}${cleanRoom ? ` (${cleanRoom})` : ''}`
     }).join('<br>')
 
     const obsText = item.observacao || dataService.getSectionObservation(item.course_code || item.course_id, item.section_code) || dataService.getCourseObservation(item.course_code || item.course_id) || ''
 
     tableRows += `
       <tr>
-        <td><strong>${item.course_name || item.course_code}</strong></td>
-        <td>${item.course_code}</td>
-        <td>${item.section_code}</td>
-        <td>${item.professor_name || '—'}</td>
+        <td><strong>${escapeHtml(item.course_name || item.course_code)}</strong></td>
+        <td>${escapeHtml(item.course_code)}</td>
+        <td>${escapeHtml(item.section_code)}</td>
+        <td>${item.professor_name ? escapeHtml(item.professor_name) : '—'}</td>
         <td>${timesList}</td>
-        <td>${obsText ? obsText.replace(/\n/g, '<br>') : '—'}</td>
+        <td>${obsText ? escapeHtml(obsText).replace(/\n/g, '<br>') : '—'}</td>
       </tr>
     `
   })
@@ -664,15 +680,15 @@ const exportToPDF = (gradeObj, scheduleIndex) => {
       const isElective = isElectiveItem(item)
       const palette = getPrintPalette(item.campus, isConflict)
       const isShort = duration < 75
-      const cleanRoom = formatPrintRoom(item.room)
+      const cleanRoom = escapeHtml(formatPrintRoom(item.room))
           const cap = dataService.getSectionCapacity(item, curriculumService.getSelectedCourse())
           const capHtml = cap !== null ? ` <span style="font-size: 0.9em; opacity: 0.9;">(👥 ${cap} vagas)</span>` : ''
           dayCards += `
         <div class="class-card ${isShort ? 'short-card' : ''} ${isConflict ? 'conflict' : ''} ${isElective ? 'elective-hatched' : ''}" style="top: ${top}px; height: ${height}px; background-color: ${palette.bg} !important; border-left: 4px solid ${palette.border} !important; color: ${palette.text} !important;">
-          <div class="class-card-title ${isConflict ? 'conflict' : ''}" style="color: ${palette.text} !important;">${item.course_name || item.course_code}</div>
-          <div class="class-card-details turma-details" style="color: ${palette.text} !important; opacity: 0.95;"><strong>Turma:</strong> ${item.section_code}${capHtml}</div>
+          <div class="class-card-title ${isConflict ? 'conflict' : ''}" style="color: ${palette.text} !important;">${escapeHtml(item.course_name || item.course_code)}</div>
+          <div class="class-card-details turma-details" style="color: ${palette.text} !important; opacity: 0.95;"><strong>Turma:</strong> ${escapeHtml(item.section_code)}${capHtml}</div>
           ${cleanRoom ? `<div class="class-card-details location-details" style="color: ${palette.text} !important; opacity: 0.9;">📍 ${cleanRoom}</div>` : ''}
-          ${item.professor_name ? `<div class="class-card-details professor-details" style="color: ${palette.text} !important; opacity: 0.85;"><strong>Prof:</strong> ${item.professor_name}</div>` : ''}
+          ${item.professor_name ? `<div class="class-card-details professor-details" style="color: ${palette.text} !important; opacity: 0.85;"><strong>Prof:</strong> ${escapeHtml(item.professor_name)}</div>` : ''}
         </div>
       `
     })
@@ -1166,6 +1182,107 @@ const exportToPDF = (gradeObj, scheduleIndex) => {
   }, 250)
 }
 
+const icsDialogOpen = ref(false)
+const icsDialogGrade = ref(null)
+const icsStartDate = ref('')
+const icsEndDate = ref('')
+const icsError = ref('')
+
+const openIcsDialog = (gradeObj) => {
+  icsDialogGrade.value = gradeObj
+  icsStartDate.value = ''
+  icsEndDate.value = ''
+  icsError.value = ''
+  icsDialogOpen.value = true
+}
+
+const icsPad2 = n => String(n).padStart(2, '0')
+
+const toIcsLocalDateTime = (date, hhmmss) => {
+  const [h, m] = (hhmmss || '00:00:00').split(':').map(Number)
+  return `${date.getFullYear()}${icsPad2(date.getMonth() + 1)}${icsPad2(date.getDate())}T${icsPad2(h)}${icsPad2(m || 0)}00`
+}
+
+const toIcsUtcStamp = (date) =>
+  `${date.getUTCFullYear()}${icsPad2(date.getUTCMonth() + 1)}${icsPad2(date.getUTCDate())}T${icsPad2(date.getUTCHours())}${icsPad2(date.getUTCMinutes())}${icsPad2(date.getUTCSeconds())}Z`
+
+// RFC 5545 pede escape de vírgula/ponto-e-vírgula/barra invertida em valores de texto.
+const icsEscapeText = (str) => String(str || '').replace(/[\\;,]/g, m => '\\' + m).replace(/\n/g, '\\n')
+
+function confirmExportICS() {
+  const gradeObj = icsDialogGrade.value
+  icsError.value = ''
+  if (!gradeObj || !icsStartDate.value || !icsEndDate.value) {
+    icsError.value = 'Informe as duas datas.'
+    return
+  }
+  const start = new Date(`${icsStartDate.value}T00:00:00`)
+  const end = new Date(`${icsEndDate.value}T23:59:59`)
+  if (end < start) {
+    icsError.value = 'A data de fim precisa ser depois da data de início.'
+    return
+  }
+
+  const untilStr = `${end.getFullYear()}${icsPad2(end.getMonth() + 1)}${icsPad2(end.getDate())}T235959`
+  const dtstamp = toIcsUtcStamp(new Date())
+
+  // ponytail: sem line-folding de RFC 5545 (linhas <=75 octetos) - SUMMARY/LOCATION aqui são
+  // curtos o bastante pra todo client testado aceitar sem folding; revisitar se algum campo
+  // longo (ex: observação de turma) entrar nesses valores no futuro.
+  const events = (gradeObj.items || []).map(item => {
+    const isoWeekday = dayOrder[item.day_of_week]
+    if (!isoWeekday || !item.start_time || !item.end_time) return null
+    // Acha a 1ª ocorrência do dia da semana do item a partir da data de início, não importa
+    // em que dia da semana a data de início caia.
+    const jsWeekday = isoWeekday % 7 // dayOrder: 1=segunda..7=domingo; Date#getDay: 0=domingo..6=sábado
+    const firstOccurrence = new Date(start)
+    firstOccurrence.setDate(firstOccurrence.getDate() + ((jsWeekday - firstOccurrence.getDay() + 7) % 7))
+    if (firstOccurrence > end) return null
+
+    return [
+      'BEGIN:VEVENT',
+      `UID:${item.section_id || item.course_code}-${isoWeekday}-${item.start_time}@pam-ufrgs`,
+      `DTSTAMP:${dtstamp}`,
+      `DTSTART:${toIcsLocalDateTime(firstOccurrence, item.start_time)}`,
+      `DTEND:${toIcsLocalDateTime(firstOccurrence, item.end_time)}`,
+      `RRULE:FREQ=WEEKLY;UNTIL=${untilStr}`,
+      `SUMMARY:${icsEscapeText(`${item.course_name || item.course_code} (${item.course_code})`)}`,
+      ...(formatRoom(item.room) ? [`LOCATION:${icsEscapeText(formatRoom(item.room))}`] : []),
+      'END:VEVENT'
+    ].join('\r\n')
+  }).filter(Boolean)
+
+  if (events.length === 0) {
+    icsError.value = 'Nenhuma aula cai dentro do período informado.'
+    return
+  }
+
+  const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//PAM UFRGS//Previsão de Horário//PT', ...events, 'END:VCALENDAR'].join('\r\n')
+
+  const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'horario-pam-ufrgs.ics'
+  a.click()
+  URL.revokeObjectURL(url)
+
+  icsDialogOpen.value = false
+}
+
+const compareSelection = ref([]) // até 2 gradeObj selecionados para comparação lado a lado
+const compareDialogOpen = ref(false)
+
+const isSelectedForCompare = (gradeObj) => compareSelection.value.includes(gradeObj)
+
+function toggleCompareSelection(gradeObj) {
+  if (isSelectedForCompare(gradeObj)) {
+    compareSelection.value = compareSelection.value.filter(g => g !== gradeObj)
+  } else if (compareSelection.value.length < 2) {
+    compareSelection.value = [...compareSelection.value, gradeObj]
+  }
+}
+
 onMounted(() => {
   loadSchedules()
 })
@@ -1174,8 +1291,11 @@ onMounted(() => {
 <template>
   <v-container>
     <v-card class="mx-auto rounded-xl shadow-premium" elevation="2">
-      <v-card-title class="text-h5 font-weight-bold pa-6 d-flex align-center justify-space-between border-bottom">
-        Grades de Horários Geradas
+      <v-card-title class="text-h4 font-weight-bold pa-6 d-flex align-center justify-space-between border-bottom">
+        <div class="d-flex align-center ga-3">
+          <v-icon icon="mdi-calendar-multiple-check" color="primary" size="x-large"></v-icon>
+          Grades de Horários Geradas
+        </div>
         <v-btn color="primary" variant="outlined" class="rounded-lg" @click="emit('back')">
           Voltar
         </v-btn>
@@ -1189,11 +1309,11 @@ onMounted(() => {
 
         <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4 rounded-lg" />
 
-        <div v-if="!loading && allScheduleOptions.length === 0 && !error">
+        <div v-if="!loading && allScheduleOptions.length === 0 && !error && conflictReasons.length > 0">
           <v-alert type="warning" variant="tonal" icon="mdi-alert-circle-outline" class="rounded-xl pa-5 border-thin">
             <div class="text-h6 font-weight-bold mb-2">Não foi possível gerar grades de horários</div>
             <div class="text-body-1 mb-3">
-              Encontramos conflitos ou indisponibilidades que impedem a combinação das disciplinas selecionadas:
+              Encontramos conflitos que impedem a combinação das disciplinas selecionadas:
             </div>
             <ul class="pl-5 mb-4">
               <li v-for="(reason, rIdx) in conflictReasons" :key="rIdx" class="mb-3 font-weight-medium text-body-1" style="white-space: pre-line;">
@@ -1204,6 +1324,34 @@ onMounted(() => {
               Voltar e Ajustar Disciplinas
             </v-btn>
           </v-alert>
+        </div>
+
+        <div v-else-if="!loading && allScheduleOptions.length === 0 && !error && (unavailableReasons.length > 0 || restrictedReasons.length > 0)">
+          <v-alert v-if="unavailableReasons.length > 0" type="info" variant="tonal" icon="mdi-calendar-remove-outline" class="rounded-xl pa-5 border-thin mb-4">
+            <div class="text-h6 font-weight-bold mb-2">Sem turma cadastrada para este período ainda</div>
+            <div class="text-body-1 mb-3">
+              Normal para semestres futuros - só existem turmas cadastradas para o período atual (2026/2). Não é um conflito de horário.
+            </div>
+            <ul class="pl-5" :class="restrictedReasons.length > 0 ? '' : 'mb-4'">
+              <li v-for="(reason, rIdx) in unavailableReasons" :key="rIdx" class="mb-2 text-body-1" style="white-space: pre-line;">
+                {{ reason }}
+              </li>
+            </ul>
+          </v-alert>
+          <v-alert v-if="restrictedReasons.length > 0" type="warning" variant="tonal" icon="mdi-account-alert-outline" class="rounded-xl pa-5 border-thin">
+            <div class="text-h6 font-weight-bold mb-2">Turma existe, mas restrita a outro currículo</div>
+            <div class="text-body-1 mb-3">
+              Essas disciplinas têm turma aberta neste período, mas só para o outro currículo. Confirme no Portal do Aluno se também há vaga para o seu currículo:
+            </div>
+            <ul class="pl-5 mb-4">
+              <li v-for="(reason, rIdx) in restrictedReasons" :key="rIdx" class="mb-2 text-body-1" style="white-space: pre-line;">
+                {{ reason }}
+              </li>
+            </ul>
+          </v-alert>
+          <v-btn color="primary" variant="flat" prepend-icon="mdi-arrow-left" class="text-none font-weight-bold rounded-lg mt-2" @click="$emit('back')">
+            Voltar
+          </v-btn>
         </div>
 
         <div v-else-if="!loading && allScheduleOptions.length > 0 && scheduleOptions.length === 0 && !error">
@@ -1222,8 +1370,8 @@ onMounted(() => {
           <!-- PAINEL FIXAR TURMAS (PÓS-FILTRO) -->
           <v-card variant="outlined" class="mb-6 rounded-xl border-thin bg-surface-light">
             <v-card-text class="pa-4">
-              <div class="d-flex align-center justify-space-between flex-wrap gap-3 mb-3">
-                <div class="d-flex align-center gap-2 flex-wrap">
+              <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-3">
+                <div class="d-flex align-center ga-2 flex-wrap">
                   <v-icon color="primary" icon="mdi-pin-outline"></v-icon>
                   <span class="text-subtitle-1 font-weight-bold">Fixar Turmas para Filtrar Grades</span>
                   <v-chip size="small" color="primary" variant="tonal" class="ml-2 font-weight-bold">
@@ -1246,7 +1394,7 @@ onMounted(() => {
                 </v-btn>
               </div>
 
-              <div class="d-flex flex-wrap gap-2">
+              <div class="d-flex flex-wrap ga-2">
                 <v-menu v-for="course in availableCoursesInSchedules" :key="course.code">
                   <template v-slot:activator="{ props }">
                     <v-btn
@@ -1296,7 +1444,7 @@ onMounted(() => {
               </div>
 
               <!-- Switch e Legenda de Campi -->
-              <div class="d-flex flex-wrap align-center justify-space-between gap-3 mt-4 pt-3 border-top-thin">
+              <div class="d-flex flex-wrap align-center justify-space-between ga-3 mt-4 pt-3 border-top-thin">
                 <v-switch
                   v-model="filterInterCampus"
                   color="primary"
@@ -1306,7 +1454,7 @@ onMounted(() => {
                   class="font-weight-medium"
                 ></v-switch>
 
-                <div class="d-flex align-center flex-wrap gap-2">
+                <div class="d-flex align-center flex-wrap ga-2">
                   <span class="text-caption font-weight-bold">Legenda de Campi:</span>
                   <v-chip size="small" color="primary" variant="flat" prepend-icon="mdi-domain">Centro</v-chip>
                   <v-chip size="small" color="success" variant="flat" prepend-icon="mdi-pine-tree">Vale</v-chip>
@@ -1317,6 +1465,22 @@ onMounted(() => {
             </v-card-text>
           </v-card>
 
+          <v-alert
+            v-if="compareSelection.length === 2"
+            type="info"
+            variant="tonal"
+            class="mb-4"
+            closable
+            @click:close="compareSelection = []"
+          >
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+              <span class="font-weight-medium">2 opções selecionadas para comparar.</span>
+              <v-btn color="primary" variant="flat" size="small" class="font-weight-bold rounded-lg" @click="compareDialogOpen = true">
+                Comparar agora
+              </v-btn>
+            </div>
+          </v-alert>
+
           <v-row>
           <v-col
             v-for="(gradeObj, scheduleIndex) in scheduleOptions"
@@ -1324,8 +1488,8 @@ onMounted(() => {
             cols="12"
           >
             <v-card variant="outlined" class="mb-6 rounded-xl border-thin">
-              <v-card-title class="text-subtitle-1 font-weight-bold pa-4 d-flex justify-space-between align-center flex-wrap border-bottom gap-2">
-                <div class="d-flex align-center gap-2 flex-wrap">
+              <v-card-title class="text-subtitle-1 font-weight-bold pa-4 d-flex justify-space-between align-center flex-wrap border-bottom ga-2">
+                <div class="d-flex align-center ga-2 flex-wrap">
                   <span class="text-h6 font-weight-bold">Opção {{ scheduleIndex + 1 }}</span>
                   <v-chip size="small" color="primary" variant="tonal" class="font-weight-bold">
                     {{ gradeObj.selected_course_count || (gradeObj.items ? new Set(gradeObj.items.map(i => i.course_code || i.course_id)).size : 0) }} disciplina(s)
@@ -1334,7 +1498,7 @@ onMounted(() => {
                     {{ dataService.getScheduleTotalCredits(gradeObj.items) }} créditos
                   </v-chip>
                 </div>
-                <div class="d-flex align-center gap-2 flex-wrap">
+                <div class="d-flex align-center ga-2 flex-wrap">
                   <v-btn
                     color="success"
                     variant="flat"
@@ -1365,11 +1529,32 @@ onMounted(() => {
                   >
                     Salvar PDF
                   </v-btn>
+                  <v-btn
+                    color="primary"
+                    variant="tonal"
+                    size="small"
+                    prepend-icon="mdi-calendar-export-outline"
+                    class="rounded-lg font-weight-bold"
+                    @click="openIcsDialog(gradeObj)"
+                  >
+                    Exportar .ics
+                  </v-btn>
+                  <v-btn
+                    :color="isSelectedForCompare(gradeObj) ? 'primary' : undefined"
+                    :variant="isSelectedForCompare(gradeObj) ? 'flat' : 'outlined'"
+                    size="small"
+                    prepend-icon="mdi-compare-horizontal"
+                    class="rounded-lg font-weight-bold"
+                    :disabled="!isSelectedForCompare(gradeObj) && compareSelection.length >= 2"
+                    @click="toggleCompareSelection(gradeObj)"
+                  >
+                    {{ isSelectedForCompare(gradeObj) ? 'Selecionado p/ comparar' : 'Comparar' }}
+                  </v-btn>
                 </div>
               </v-card-title>
 
               <!-- Alternador de Modo de Visualização (Grade / Dia a Dia) -->
-              <div class="px-4 pt-3 pb-1 d-flex align-center justify-space-between flex-wrap gap-2">
+              <div class="px-4 pt-3 pb-1 d-flex align-center justify-space-between flex-wrap ga-2">
                 <div class="text-caption text-medium-emphasis">
                   <span v-if="scheduleViewMode === 'timeline'">Visualizando grade em formato Dia a Dia (otimizado para celular/lista)</span>
                   <span v-else>Visualizando tabela horária completa (deslize horizontalmente se necessário)</span>
@@ -1406,17 +1591,17 @@ onMounted(() => {
                     </v-tab>
                   </v-tabs>
 
-                  <div v-if="gradeObj.groupedByDay[selectedTimelineDay] && gradeObj.groupedByDay[selectedTimelineDay].length > 0" class="d-flex flex-column gap-3">
+                  <div v-if="gradeObj.groupedByDay[selectedTimelineDay] && gradeObj.groupedByDay[selectedTimelineDay].length > 0" class="d-flex flex-column ga-3">
                     <v-card
                       v-for="item in gradeObj.groupedByDay[selectedTimelineDay]"
                       :key="item.id || item.course_code + '-' + item.start_time"
                       variant="outlined"
                       :color="getCampusColor(item.campus, getCellConflict(gradeObj.items, item))"
-                      class="pa-4 rounded-xl d-flex flex-column gap-2"
+                      class="pa-4 rounded-xl d-flex flex-column ga-2"
                       :class="{ 'bg-error-suttle': getCellConflict(gradeObj.items, item) }"
                     >
-                      <div class="d-flex justify-space-between align-center flex-wrap gap-2">
-                        <div class="d-flex align-center gap-2">
+                      <div class="d-flex justify-space-between align-center flex-wrap ga-2">
+                        <div class="d-flex align-center ga-2">
                           <span v-if="hasCampusWarning(gradeObj.items, item)" title="Campus não informado em aula próxima a outra">⚠️</span>
                           <span class="font-weight-bold text-subtitle-1 text-primary">
                             {{ item.course_code }} - {{ item.course_name }}
@@ -1436,12 +1621,23 @@ onMounted(() => {
                             </v-icon>
                           </span>
                         </div>
-                        <v-chip size="small" :color="getCampusColor(item.campus, getCellConflict(gradeObj.items, item))" variant="flat" class="font-weight-bold">
-                          {{ item.start_time.slice(0,5) }} às {{ item.end_time.slice(0,5) }}
-                        </v-chip>
+                        <div class="d-flex align-center ga-1">
+                          <v-chip size="small" :color="getCampusColor(item.campus, getCellConflict(gradeObj.items, item))" variant="flat" class="font-weight-bold">
+                            {{ item.start_time.slice(0,5) }} às {{ item.end_time.slice(0,5) }}
+                          </v-chip>
+                          <v-btn
+                            v-if="isElectiveItem(item)"
+                            icon="mdi-close"
+                            size="x-small"
+                            variant="text"
+                            color="error"
+                            title="Remover eletiva desta grade"
+                            @click="removeElectiveFromSchedule(gradeObj, item)"
+                          ></v-btn>
+                        </div>
                       </div>
 
-                      <div class="d-flex align-center gap-4 text-body-2 flex-wrap">
+                      <div class="d-flex align-center ga-4 text-body-2 flex-wrap">
                         <span class="d-flex align-center"><strong>Turma:</strong>&nbsp;{{ item.section_code }}</span>
                         <span v-if="dataService.getSectionCapacity(item, curriculumService.getSelectedCourse()) !== null" class="d-inline-flex align-center text-caption opacity-90">
                           <v-icon icon="mdi-account-group" size="x-small" class="mr-1"></v-icon>{{ dataService.getSectionCapacity(item, curriculumService.getSelectedCourse()) }} vagas
@@ -1541,11 +1737,21 @@ onMounted(() => {
                               :color="getCampusColor(item.campus, getCellConflict(gradeObj.items, item))"
                               class="pa-2 rounded-xl text-left class-card cursor-pointer"
                               elevation="0"
-                              :class="{ 'conflict-border': getCellConflict(gradeObj.items, item) }"
+                              :class="{ 'conflict-border': getCellConflict(gradeObj.items, item), 'elective-card-hatched': isElectiveItem(item) }"
                               :style="getCardStyle(item, gradeObj.startHour)"
                             >
-                              <div class="text-caption font-weight-bold card-title-clamp d-flex align-center justify-space-between gap-1">
-                                <div class="d-flex align-center gap-1">
+                              <v-btn
+                                v-if="isElectiveItem(item)"
+                                icon="mdi-close"
+                                size="x-small"
+                                variant="flat"
+                                color="error"
+                                class="elective-remove-btn"
+                                title="Remover eletiva desta grade"
+                                @click.stop="removeElectiveFromSchedule(gradeObj, item)"
+                              ></v-btn>
+                              <div class="text-caption font-weight-bold card-title-clamp d-flex align-center justify-space-between ga-1">
+                                <div class="d-flex align-center ga-1">
                                   <span v-if="hasCampusWarning(gradeObj.items, item)" title="Campus não informado em aula próxima a outra">⚠️</span>
                                   <span>
                                     {{ item.course_name }}
@@ -1682,6 +1888,112 @@ onMounted(() => {
 
     <!-- Modal de Sugestão de Eletivas -->
     <ElectiveSuggestionsModal ref="electivesModalRef" @add-section="onAddElectiveSection" />
+
+    <v-dialog v-model="compareDialogOpen" max-width="1600" scrollable>
+      <v-card class="rounded-xl">
+        <v-card-title class="d-flex align-center justify-space-between pa-4 border-bottom">
+          <span class="text-h6 font-weight-bold">Comparar horários</span>
+          <v-btn icon="mdi-close" variant="text" @click="compareDialogOpen = false"></v-btn>
+        </v-card-title>
+        <v-card-text class="pa-4">
+          <v-row>
+            <v-col v-for="(gradeObj, i) in compareSelection" :key="i" cols="12" md="6">
+              <div class="text-subtitle-1 font-weight-bold mb-2">
+                Opção {{ scheduleOptions.indexOf(gradeObj) + 1 }}
+                <v-chip size="small" color="success" variant="tonal" class="ml-2 font-weight-bold">
+                  {{ dataService.getScheduleTotalCredits(gradeObj.items) }} créditos
+                </v-chip>
+              </div>
+              <div class="calendar-wrapper rounded-xl border-thin bg-surface">
+                <div class="calendar-container">
+                  <div class="calendar-header border-bottom">
+                    <div class="time-axis-header"></div>
+                    <div v-for="dia in daysArray" :key="dia.index" class="day-header-col">{{ dia.name }}</div>
+                  </div>
+                  <div class="calendar-body">
+                    <div class="time-axis">
+                      <div
+                        v-for="hour in (gradeObj.endHour - gradeObj.startHour + 1)"
+                        :key="hour"
+                        class="time-label-container"
+                        :style="{ height: `${HOUR_HEIGHT}px` }"
+                      >
+                        <span class="time-label">{{ String(gradeObj.startHour + hour - 1).padStart(2, '0') }}:00</span>
+                      </div>
+                    </div>
+                    <div class="grid-area">
+                      <div class="grid-lines-bg">
+                        <div
+                          v-for="hour in (gradeObj.endHour - gradeObj.startHour + 1)"
+                          :key="hour"
+                          class="grid-hour-row"
+                          :style="{ height: `${HOUR_HEIGHT}px` }"
+                        ></div>
+                      </div>
+                      <div class="columns-container" :style="{ height: `${gradeObj.totalHeight}px` }">
+                        <div v-for="dia in daysArray" :key="dia.index" class="day-column">
+                          <v-card
+                            v-for="item in gradeObj.groupedByDay[dia.index]"
+                            :key="item.id || item.course_code + '-' + item.start_time"
+                            variant="tonal"
+                            :color="getCampusColor(item.campus, getCellConflict(gradeObj.items, item))"
+                            class="pa-2 rounded-xl text-left class-card"
+                            elevation="0"
+                            :class="{ 'conflict-border': getCellConflict(gradeObj.items, item) }"
+                            :style="getCardStyle(item, gradeObj.startHour)"
+                          >
+                            <div class="text-caption font-weight-bold card-title-clamp">{{ item.course_name }}</div>
+                            <div class="text-caption opacity-90 card-text-clamp">Turma {{ item.section_code }}</div>
+                            <div class="text-caption opacity-85 card-text-clamp">📍 {{ item.room ? formatRoom(item.room) : item.campus }}</div>
+                          </v-card>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </v-col>
+          </v-row>
+        </v-card-text>
+      </v-card>
+    </v-dialog>
+
+    <v-dialog v-model="icsDialogOpen" max-width="420">
+      <v-card class="rounded-xl">
+        <v-card-title class="d-flex align-center justify-space-between pa-4">
+          <span class="text-h6 font-weight-bold">Exportar .ics</span>
+          <v-btn icon="mdi-close" variant="text" @click="icsDialogOpen = false"></v-btn>
+        </v-card-title>
+        <v-card-text class="pa-4 pt-0">
+          <div class="text-caption text-medium-emphasis mb-3">
+            Informe o período do semestre pra gerar os eventos recorrentes semanais corretamente.
+          </div>
+          <v-text-field
+            v-model="icsStartDate"
+            type="date"
+            label="Data de início do semestre"
+            variant="outlined"
+            density="comfortable"
+            hide-details
+            class="mb-3"
+          ></v-text-field>
+          <v-text-field
+            v-model="icsEndDate"
+            type="date"
+            label="Data de fim do semestre"
+            variant="outlined"
+            density="comfortable"
+            hide-details
+          ></v-text-field>
+          <v-alert v-if="icsError" type="error" variant="tonal" density="compact" class="mt-3">{{ icsError }}</v-alert>
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer></v-spacer>
+          <v-btn variant="text" @click="icsDialogOpen = false">Cancelar</v-btn>
+          <v-btn color="primary" variant="flat" class="font-weight-bold rounded-lg" @click="confirmExportICS">Exportar</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
 
     <!-- Notificação Global desta Tela -->
     <v-snackbar
@@ -1861,6 +2173,14 @@ onMounted(() => {
 
 .elective-card-hatched {
   border: 1.5px dashed currentColor !important;
+}
+
+.elective-remove-btn {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  z-index: 5;
+  opacity: 0.85;
 }
 
 .card-title-clamp {
